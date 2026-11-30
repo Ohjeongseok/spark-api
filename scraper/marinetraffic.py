@@ -75,16 +75,115 @@ def _parse_iso(ts: str) -> float | None:
         return None
 
 
+# 한국 해역 밖에 있는 타겟 선박은 MMSI 로 따로 구독해서 전 세계 어디서든 따라간다
+# (익명 한도: MMSI 10척. 지역 구독 면적과는 별개)
+OPENWATERS_MAX_MMSI = 10
+_ow_ws = None
+_tracked_mmsis: list[int] = []
+
+
+def _ow_subscription(snapshot: bool = True) -> dict:
+    sub = {"type": "subscribe", "bbox": [OPENWATERS_BBOX], "snapshot": snapshot}
+    if _tracked_mmsis:
+        sub["mmsi"] = list(_tracked_mmsis)
+    return sub
+
+
+async def set_tracked_vessels(mmsis: list) -> bool:
+    """추적할 타겟 선박 MMSI 목록을 바꾼다. 바뀌었으면 구독을 갱신(최근 위치도 다시 받음)."""
+    global _tracked_mmsis
+    clean = []
+    for m in mmsis:
+        try:
+            v = int(m)
+        except (TypeError, ValueError):
+            continue
+        if 100000000 <= v <= 999999999 and v not in clean:
+            clean.append(v)
+    clean = clean[:OPENWATERS_MAX_MMSI]
+    if sorted(clean) == sorted(_tracked_mmsis):
+        return False
+    _tracked_mmsis = clean
+    _STATS["openwaters"]["tracked_mmsi"] = list(clean)
+    ws = _ow_ws
+    if ws is not None:
+        try:
+            await ws.send(json.dumps(_ow_subscription(snapshot=True)))
+            logger.info(f"Open Waters 타겟 추적 갱신: {clean}")
+        except Exception as e:
+            logger.warning(f"Open Waters 구독 갱신 실패(재연결 때 반영): {e}")
+    return True
+
+
+def in_korea_bbox(lat, lon) -> bool:
+    b = OPENWATERS_BBOX
+    return lat is not None and lon is not None and b[0] <= lat <= b[2] and b[1] <= lon <= b[3]
+
+
+def resolve_mmsi(vessel_name: str, callsign: str = "", port: str = "") -> tuple[str | None, dict | None]:
+    """선박명(+콜사인)으로 MMSI 와 알려진 위치를 찾는다. 캐시에 없으면 Open Waters 검색(15분 캐시)."""
+    cs, imo = parse_callsign_imo(callsign)
+    mm = set()
+    if imo:
+        mm |= _BY_IMO.get(imo, set())
+    if cs and not mm:
+        mm |= _BY_CALLSIGN.get(cs, set())
+    if not mm and len(_norm_name(vessel_name)) >= 3:
+        mm |= _BY_NAME.get(_norm_name(vessel_name), set())
+    center = PORT_COORDS.get(port)
+    best = None
+    for m in mm:
+        s = _SHIPS.get(m)
+        if not s:
+            continue
+        d = _distance_km(center, (s["lat"], s["lon"])) if (center and s["lat"] is not None) else 0
+        if best is None or d < best[0]:
+            best = (d, m, s)
+    if best and (best[0] <= _OW_MAX_DISTANCE_KM or cs or imo):
+        s = best[2]
+        return best[1], {"lat": s["lat"], "lon": s["lon"], "updated_at": s["updated_at"]}
+    r = openwaters_last_known(vessel_name, callsign=callsign, port=port)
+    if r and r.get("mmsi"):
+        return r["mmsi"], r
+    return None, None
+
+
+def _seed_ship(pr: dict):
+    """Open Waters 검색 결과의 선박 정보(이름·콜사인·IMO)를 캐시에 등록 (위치는 넣지 않음 — 실시간만 위치로 씀)."""
+    mmsi = str(pr.get("mmsi") or "").strip()
+    if not mmsi:
+        return
+    ship = _SHIPS.get(mmsi)
+    if ship is None:
+        ship = {"mmsi": mmsi, "name": "", "callsign": "", "imo": "", "destination": "N/A",
+                "eta": "N/A", "speed": "N/A", "course": "N/A", "heading": None,
+                "nav_status": "N/A", "lat": None, "lon": None, "updated_at": 0, "seen": time.time()}
+        _SHIPS[mmsi] = ship
+    name = (pr.get("name") or "").strip()
+    if name and not ship["name"]:
+        ship["name"] = name
+        _index(_BY_NAME, _norm_name(name), mmsi)
+    cs = _norm_callsign(pr.get("callsign"))
+    if cs and not ship["callsign"]:
+        ship["callsign"] = cs
+        _index(_BY_CALLSIGN, cs, mmsi)
+    imo = str(pr.get("imo") or "")
+    if imo.isdigit() and len(imo) == 7 and not ship["imo"]:
+        ship["imo"] = imo
+        _index(_BY_IMO, imo, mmsi)
+
+
 async def start_openwaters_listener():
-    """Open Waters 익명 스트림으로 한국 해역을 구독한다. 접속하자마자 최근 30분 위치(snapshot)를 받고
-    이후 들어오는 위치를 계속 받는다. 끊어지면 자동 재연결."""
+    """Open Waters 익명 스트림으로 한국 해역 + 추적 중인 타겟 선박(MMSI)을 구독한다.
+    접속하자마자 최근 위치(snapshot)를 받고 이후 들어오는 위치를 계속 받는다. 끊어지면 자동 재연결."""
+    global _ow_ws
     st = _STATS["openwaters"]
-    sub = {"type": "subscribe", "bbox": [OPENWATERS_BBOX], "snapshot": True}
     backoff = 5
     while True:
         try:
             async with websockets.connect(OPENWATERS_WS_URL, ping_timeout=30, max_size=2**22, open_timeout=20) as ws:
-                await ws.send(json.dumps(sub))
+                await ws.send(json.dumps(_ow_subscription(snapshot=True)))
+                _ow_ws = ws
                 st["connected"] = True
                 st["connected_since"] = int(time.time())
                 logger.info("Open Waters 연결 성공 - 한국 해역 수신 시작")
@@ -109,6 +208,7 @@ async def start_openwaters_listener():
         except Exception as e:
             st["last_error"] = f"{type(e).__name__}: {e}"[:200]
             logger.error(f"Open Waters 연결 끊김, {backoff}초 후 재연결: {e}")
+        _ow_ws = None
         st["connected"] = False
         st["reconnects"] += 1
         await asyncio.sleep(backoff)
@@ -292,7 +392,8 @@ def _handle_message(msg: dict, ts: float | None = None, source: str = "aisstream
 
 def _prune(now: float):
     """오래 소식 없는 선박을 캐시와 색인에서 제거"""
-    dead = [m for m, s in _SHIPS.items() if now - s.get("seen", 0) > _CACHE_KEEP_SEC]
+    keep = {str(m) for m in _tracked_mmsis}
+    dead = [m for m, s in _SHIPS.items() if now - s.get("seen", 0) > _CACHE_KEEP_SEC and m not in keep]
     for m in dead:
         _SHIPS.pop(m, None)
     if dead:
@@ -371,7 +472,8 @@ def get_vessel_info(vessel_name: str, timeout: int = 10, callsign: str = "", imo
 # ── Open Waters 마지막 위치 검색 (실시간 위치가 없을 때만) ──
 _OW_LOOKUP_CACHE: dict[tuple, tuple[float, dict | None]] = {}
 _OW_LOOKUP_TTL_SEC = 15 * 60           # 같은 선박은 15분에 한 번만 조회 (익명 한도: 분당 20회)
-_OW_MAX_DISTANCE_KM = 1500             # 항구에서 이보다 먼 동명 선박은 다른 배로 본다
+_OW_MAX_DISTANCE_KM = 3000             # 이름만 같은 배는 항구에서 이 거리 안(동아시아: 대만·중국 연안·일본)만 인정
+                                       # 콜사인·IMO 가 일치하면 거리와 상관없이 같은 배로 본다
 
 
 def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") -> dict | None:
@@ -405,14 +507,15 @@ def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") 
                 continue
             lon, lat = coords[0], coords[1]
             dist = _distance_km(center, (lat, lon)) if center else 0
-            if center and dist > _OW_MAX_DISTANCE_KM:
+            same_id = bool((cs and _norm_callsign(pr.get("callsign")) == cs) or (imo and str(pr.get("imo") or "") == imo))
+            if center and dist > _OW_MAX_DISTANCE_KM and not same_id:
                 continue
-            same_id = (cs and _norm_callsign(pr.get("callsign")) == cs) or (imo and str(pr.get("imo") or "") == imo)
             cands.append((0 if same_id else 1, dist, lat, lon, pr))
         if cands:
             cands.sort(key=lambda c: (c[0], c[1]))
             _, dist, lat, lon, pr = cands[0]
             seen = _parse_iso(pr.get("seen")) or 0
+            _seed_ship(pr)
             sog, cog, hd = pr.get("sog"), pr.get("cog"), pr.get("heading")
             result = {
                 "position": f"{round(lat, 4)}°N, {round(lon, 4)}°E",
