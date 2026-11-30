@@ -13,6 +13,7 @@ import json
 import random
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 import firebase_admin
@@ -45,63 +46,126 @@ _last_monitor: dict = {}
 _server_started_at = time.time()
 
 # ── 오래 연락 없는 사용자 정리 ──
-# 앱을 지운 폰의 타겟은 서버에 계속 남는다. 폰은 15분마다 /health 로 연락하므로,
-# 30일 넘게 아무 연락이 없는 사용자 ID 의 타겟·토큰만 지운다.
-# (Firebase 의 '앱 삭제됨' 응답에는 의존하지 않는다 — 토큰이 바뀐 정상 폰을 지울 위험이 있어서)
+# 앱을 지운 폰의 타겟은 서버에 계속 남는다. 30일 넘게 아무 연락이 없는 사용자 ID 중에서,
+# 알림 토큰이 더는 유효하지 않은(= 앱이 지워진) 사용자만 지운다.
+# - "연락": 새 앱의 15분 연동 점검, 위젯 갱신, 앱 사용 등 서버 호출
+# - 옛 버전 앱은 앱을 열 때만 연락하므로, 지우기 직전에 Firebase 로 토큰을 검사(실제 발송 없음)해서
+#   앱이 아직 깔려 있으면 지우지 않는다. 검사 결과가 애매하면(네트워크 오류 등) 지우지 않는다.
 INACTIVE_DELETE_DAYS = 30
-_SEEN_WRITE_INTERVAL_SEC = 12 * 60 * 60   # DB 에는 사용자당 12시간에 한 번만 기록 (Neon 을 자주 깨우지 않게)
 _CLEANUP_INTERVAL_SEC = 24 * 60 * 60      # 정리는 하루 한 번
-_seen_written: dict[str, float] = {}
+_FLUSH_INTERVAL_SEC = 6 * 60 * 60         # 메모리에 모은 기록을 DB 에 쓰는 주기
+_seen_pending: dict[str, float] = {}      # 아직 DB 에 안 쓴 "연락 옴" 기록
+_last_flush = time.time()
 _last_cleanup = 0.0
 _last_cleanup_result: dict = {}
+_persist_lock = threading.Lock()
 
 
 def touch_user(user_id: str):
-    """이 사용자의 폰이 살아 있다고 기록 (12시간에 한 번만 DB에 씀). 실패해도 요청 처리는 계속."""
-    if not user_id:
-        return
-    now = time.time()
-    if now - _seen_written.get(user_id, 0) < _SEEN_WRITE_INTERVAL_SEC:
-        return
-    try:
+    """이 사용자의 폰이 살아 있다고 메모리에 기록 (DB 에는 6시간마다 한꺼번에 씀 → DB 를 깨우지 않음)."""
+    if user_id:
+        _seen_pending[user_id] = time.time()
+
+
+def flush_persistent(force: bool = False) -> dict:
+    """메모리에 모아둔 '연락 옴'·'마지막 위치' 기록을 DB 에 한꺼번에 저장."""
+    global _last_flush
+    if not force and time.time() - _last_flush < _FLUSH_INTERVAL_SEC:
+        return {}
+    with _persist_lock:
+        seen = dict(_seen_pending)
+        ais_rows = [(k, json.dumps(_ais_mem[k][0], ensure_ascii=False), _ais_mem[k][1]) for k in list(_ais_dirty) if k in _ais_mem]
+        if not seen and not ais_rows:
+            _last_flush = time.time()
+            return {"users": 0, "ais": 0}
         with get_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO user_seen (user_id, last_seen) VALUES (%s, NOW())
-                    ON CONFLICT (user_id) DO UPDATE SET last_seen = NOW()
-                """, (user_id,))
+                if seen:
+                    cur.executemany("""
+                        INSERT INTO user_seen (user_id, last_seen) VALUES (%s, to_timestamp(%s) AT TIME ZONE 'UTC')
+                        ON CONFLICT (user_id) DO UPDATE SET last_seen = GREATEST(user_seen.last_seen, EXCLUDED.last_seen)
+                    """, list(seen.items()))
+                if ais_rows:
+                    cur.executemany("""
+                        INSERT INTO ais_last_seen (vessel, data, seen_at) VALUES (%s, %s, %s)
+                        ON CONFLICT (vessel) DO UPDATE SET data = EXCLUDED.data, seen_at = EXCLUDED.seen_at
+                        WHERE ais_last_seen.seen_at <= EXCLUDED.seen_at
+                    """, ais_rows)
             conn.commit()
-        _seen_written[user_id] = now
+        for u, t in seen.items():
+            if _seen_pending.get(u) == t:
+                _seen_pending.pop(u, None)
+        for k, *_ in ais_rows:
+            _ais_dirty.discard(k)
+        _last_flush = time.time()
+        print(f"💾 일괄 저장: 사용자 {len(seen)}명, 마지막 위치 {len(ais_rows)}척")
+        return {"users": len(seen), "ais": len(ais_rows)}
+
+
+def token_alive(token: str) -> bool | None:
+    """알림 토큰이 아직 유효한지 Firebase 로 확인 (dry_run: 실제로 보내지 않음).
+    True=앱 설치됨, False=앱 삭제됨/잘못된 토큰, None=확인 불가(그럴 땐 지우지 않는다)."""
+    if not token:
+        return False           # 토큰이 아예 없으면 알림도 못 받는 상태
+    if not _firebase_initialized:
+        return None            # Firebase 를 못 쓰면 판단 보류 (지우지 않음)
+    try:
+        messaging.send(messaging.Message(token=token, data={"ping": "1"}), dry_run=True)
+        return True
+    except (messaging.UnregisteredError, messaging.SenderIdMismatchError):
+        return False
     except Exception as e:
-        print(f"user_seen 기록 실패: {e}")
+        if type(e).__name__ in ("InvalidArgumentError",) and "token" in str(e).lower():
+            return False
+        print(f"토큰 확인 불가(지우지 않음): {type(e).__name__}: {e}")
+        return None
 
 
 def cleanup_inactive_users(force: bool = False) -> dict:
-    """30일 넘게 연락 없는 사용자의 타겟·토큰 삭제 (하루 한 번)."""
+    """30일 넘게 연락 없고, 알림 토큰도 무효인 사용자의 타겟·토큰 삭제 (하루 한 번)."""
     global _last_cleanup, _last_cleanup_result
     now = time.time()
     if not force and now - _last_cleanup < _CLEANUP_INTERVAL_SEC:
         return _last_cleanup_result
     _last_cleanup = now
+    flush_persistent(force=True)  # 메모리에만 있던 "연락 옴" 기록부터 반영
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT user_id FROM user_seen
-                WHERE last_seen < NOW() - (%s || ' days')::interval
+                SELECT u.user_id,
+                       COALESCE(f.token, (SELECT t.fcm_token FROM targets t
+                                          WHERE t.user_id = u.user_id AND COALESCE(t.fcm_token, '') <> '' LIMIT 1))
+                FROM user_seen u LEFT JOIN fcm_tokens f ON f.user_id = u.user_id
+                WHERE u.last_seen < NOW() - (%s || ' days')::interval
             """, (str(INACTIVE_DELETE_DAYS),))
-            stale = [r[0] for r in cur.fetchall()]
-            deleted_targets = 0
-            if stale:
-                cur.execute("DELETE FROM targets WHERE user_id = ANY(%s)", (stale,))
+            stale = cur.fetchall()
+    to_delete, kept_alive, unknown = [], [], []
+    for uid, token in stale:
+        alive = token_alive(token) if token else False
+        if alive is True:
+            kept_alive.append(uid)
+        elif alive is False:
+            to_delete.append(uid)
+        else:
+            unknown.append(uid)
+    deleted_targets = 0
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if kept_alive:  # 앱이 아직 깔려 있음 → 살아 있는 것으로 기록하고 유지
+                cur.execute("UPDATE user_seen SET last_seen = NOW() WHERE user_id = ANY(%s)", (kept_alive,))
+            if to_delete:
+                cur.execute("DELETE FROM targets WHERE user_id = ANY(%s)", (to_delete,))
                 deleted_targets = cur.rowcount
-                cur.execute("DELETE FROM fcm_tokens WHERE user_id = ANY(%s)", (stale,))
-                cur.execute("DELETE FROM user_seen WHERE user_id = ANY(%s)", (stale,))
+                cur.execute("DELETE FROM fcm_tokens WHERE user_id = ANY(%s)", (to_delete,))
+                cur.execute("DELETE FROM user_seen WHERE user_id = ANY(%s)", (to_delete,))
         conn.commit()
-    if stale:
+    if to_delete:
         invalidate_targets_cache()
-        print(f"🧹 {INACTIVE_DELETE_DAYS}일 무연락 사용자 {len(stale)}명, 타겟 {deleted_targets}개 정리")
-    _last_cleanup_result = {"at": int(now), "users": len(stale), "targets": deleted_targets}
+        print(f"🧹 {INACTIVE_DELETE_DAYS}일 무연락 + 앱 삭제 확인 {len(to_delete)}명, 타겟 {deleted_targets}개 정리")
+    _last_cleanup_result = {"at": int(now), "users": len(to_delete), "targets": deleted_targets,
+                            "kept_alive": len(kept_alive), "unknown_kept": len(unknown)}
     return _last_cleanup_result
+
 
 # 점검용 타겟 목록 메모리 캐시.
 # Neon 무료 DB는 5분간 쿼리가 없으면 잠들고, 깨어 있는 시간만큼 월 100 CU-시간에서 차감된다.
@@ -124,13 +188,15 @@ def _load_targets() -> list[dict]:
             with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
                 # 타겟 저장 시점에 FCM 토큰이 아직 없었던 경우(앱 첫 실행 직후)를 위해
                 # fcm_tokens 테이블의 최신 토큰으로 보완한다.
+                # 알림 토큰이 없는 타겟도 함께 읽어 둔다 → 앱의 타겟 목록·위젯도 DB 없이 메모리에서 응답.
+                # (알림 점검은 토큰이 있는 타겟만 대상으로 한다)
                 cur.execute("""
-                    SELECT t.user_id, t.port, t.vessel, t.last_key,
+                    SELECT t.id, t.user_id, t.port, t.vessel, t.last_key,
                            COALESCE(NULLIF(t.fcm_token, ''), f.token) AS fcm_token,
-                           t.reminded_for
+                           t.reminded_for, COALESCE(t.missing_count, 0) AS missing_count
                     FROM targets t
                     LEFT JOIN fcm_tokens f ON f.user_id = t.user_id
-                    WHERE COALESCE(NULLIF(t.fcm_token, ''), f.token) IS NOT NULL
+                    ORDER BY t.id
                 """)
                 _targets_cache = [dict(r) for r in cur.fetchall()]
         print(f"📥 타겟 목록 DB에서 다시 읽음: {len(_targets_cache)}개")
@@ -222,39 +288,47 @@ def _vessel_key(name: str) -> str:
     return (name or "").strip().upper().replace(" ", "")
 
 
+# 선박별 마지막 AIS 위치 (메모리). 서버 시작 시 DB 에서 한 번 읽고, 바뀐 것만 6시간마다 저장.
+_ais_mem: dict[str, tuple[dict, float]] = {}
+_ais_dirty: set[str] = set()
+
+
+def load_ais_memory():
+    """서버 시작 시 DB 의 마지막 위치 기록을 메모리로 불러온다 (한 번만)."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT vessel, data, seen_at FROM ais_last_seen")
+            rows = cur.fetchall()
+    for vessel, data, seen_at in rows:
+        try:
+            _ais_mem[vessel] = (json.loads(data), float(seen_at))
+        except Exception:
+            continue
+    print(f"📥 마지막 위치 기록 {len(_ais_mem)}척 불러옴")
+
+
 def remember_ais(vessel: str, ais: dict | None):
-    """실시간 AIS가 잡혔을 때 DB에 마지막 위치로 저장 (실패해도 조회 자체는 계속)."""
+    """실시간 AIS가 잡혔을 때 마지막 위치로 기억 (메모리만, DB 는 일괄 저장 때)."""
     if not ais or ais.get("lat") is None or ais.get("lon") is None:
         return
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    INSERT INTO ais_last_seen (vessel, data, seen_at) VALUES (%s, %s, %s)
-                    ON CONFLICT (vessel) DO UPDATE SET data = EXCLUDED.data, seen_at = EXCLUDED.seen_at
-                """, (_vessel_key(vessel), json.dumps(ais, ensure_ascii=False),
-                      float(ais.get("updated_at") or time.time())))
-            conn.commit()
-    except Exception as e:
-        print(f"AIS 마지막 위치 저장 실패: {e}")
+    key = _vessel_key(vessel)
+    seen_at = float(ais.get("updated_at") or time.time())
+    old = _ais_mem.get(key)
+    if old and old[1] >= seen_at:
+        return
+    _ais_mem[key] = (dict(ais), seen_at)
+    _ais_dirty.add(key)
 
 
 def load_last_ais(vessel: str) -> dict | None:
     """실시간 AIS가 없을 때 보여줄 마지막 위치. stale=True 와 updated_at(수신 시각)을 붙여준다."""
-    try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT data, seen_at FROM ais_last_seen WHERE vessel = %s", (_vessel_key(vessel),))
-                row = cur.fetchone()
-        if not row:
-            return None
-        data = json.loads(row[0])
-        data["updated_at"] = int(row[1])
-        data["stale"] = True
-        return data
-    except Exception as e:
-        print(f"AIS 마지막 위치 조회 실패: {e}")
+    hit = _ais_mem.get(_vessel_key(vessel))
+    if not hit:
         return None
+    data = dict(hit[0])
+    data["updated_at"] = int(hit[1])
+    data["stale"] = True
+    return data
 
 
 def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[dict | None, dict | None]:
@@ -277,6 +351,43 @@ def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[di
     if ow and (not last or (ow.get("updated_at") or 0) > (last.get("updated_at") or 0)):
         last = ow
     return None, last
+
+
+# ── 항구 예보 공유 캐시 ────────────────────
+# 여러 사람의 위젯·검색·항구 현황이 같은 항구를 동시에 찾아도 도선사회 사이트는 2분에 한 번만 조회한다.
+_SCHEDULE_TTL_SEC = 120
+_SCHEDULE_FAIL_TTL_SEC = 30   # 사이트 장애로 빈 목록이면 30초만 기억 (너무 자주 재시도하지 않게)
+_sched_cache: dict[str, tuple[float, list]] = {}
+_sched_locks: dict[str, threading.Lock] = {p: threading.Lock() for p in SUPPORTED_PORTS}
+
+
+def cached_all_pob(port: str) -> list[dict]:
+    lock = _sched_locks.setdefault(port, threading.Lock())
+    with lock:  # 같은 항구를 동시에 요청하면 한 번만 조회하고 나머지는 결과를 기다린다
+        hit = _sched_cache.get(port)
+        if hit:
+            ttl = _SCHEDULE_TTL_SEC if hit[1] else _SCHEDULE_FAIL_TTL_SEC
+            if time.time() - hit[0] < ttl:
+                return list(hit[1])
+        try:
+            vessels = get_all_pob_info(port) or []
+        except Exception as e:
+            print(f"{port} 예보 조회 실패: {e}")
+            vessels = []
+        if not vessels and hit and hit[1] and time.time() - hit[0] < 30 * 60:
+            # 사이트가 잠깐 실패하면 30분 이내의 직전 목록을 계속 쓴다
+            _sched_cache[port] = (time.time() - _SCHEDULE_TTL_SEC + _SCHEDULE_FAIL_TTL_SEC, hit[1])
+            return list(hit[1])
+        _sched_cache[port] = (time.time(), vessels)
+        return list(vessels)
+
+
+def find_pob_in(vessels: list[dict], vessel: str) -> dict | None:
+    v = clean_ship_name(vessel).upper()
+    for item in vessels or []:
+        if v and v in str(item.get("ship_name", "")).upper():
+            return item
+    return None
 
 
 # ── 도선예보 변경 내용 요약 ────────────────────
@@ -446,6 +557,10 @@ async def startup():
         init_db()
     except Exception as e:
         print(f"DB 초기화 실패: {e}")
+    try:
+        load_ais_memory()
+    except Exception as e:
+        print(f"마지막 위치 기록 불러오기 실패: {e}")
     init_firebase()
     # AIS 백그라운드 리스너: 서버가 켜져 있는 동안 계속 한반도 연안 AIS 신호를
     # 수신해서 캐시에 쌓아둔다. 검색 시점에는 이 캐시를 즉시 조회하므로
@@ -453,6 +568,15 @@ async def startup():
     asyncio.create_task(start_ais_listener())
     # Open Waters: 한국 항구 근처 위치(AISHub 수신기)를 받는다. AISstream 과 같은 캐시에 합쳐진다.
     asyncio.create_task(start_openwaters_listener())
+
+
+@app.on_event("shutdown")
+def shutdown():
+    """재배포·종료 때 메모리에만 있던 기록을 잃지 않도록 저장."""
+    try:
+        flush_persistent(force=True)
+    except Exception as e:
+        print(f"종료 시 저장 실패: {e}")
 
 
 # ── 타겟 모니터링 (외부 스케줄러가 10분마다 호출) ──────────
@@ -493,7 +617,12 @@ async def _run_monitor():
             await asyncio.get_event_loop().run_in_executor(None, cleanup_inactive_users)
         except Exception as e:
             print(f"무연락 사용자 정리 실패(점검은 계속): {e}")
-        targets = await asyncio.get_event_loop().run_in_executor(None, _load_targets)
+        try:
+            await asyncio.get_event_loop().run_in_executor(None, flush_persistent)
+        except Exception as e:
+            print(f"일괄 저장 실패(다음에 재시도): {e}")
+        all_targets = await asyncio.get_event_loop().run_in_executor(None, _load_targets)
+        targets = [t for t in all_targets if t.get("fcm_token")]  # 알림을 보낼 수 있는 타겟만
         print(f"🔍 타겟 {len(targets)}개 확인 중...")
         if not targets:
             return {"checked": 0, "results": []}
@@ -503,7 +632,7 @@ async def _run_monitor():
         loop = asyncio.get_event_loop()
         ports = sorted({t["port"] for t in targets})
         schedules = await asyncio.gather(
-            *[loop.run_in_executor(None, get_all_pob_info, p) for p in ports],
+            *[loop.run_in_executor(None, cached_all_pob, p) for p in ports],
             return_exceptions=True,
         )
         by_port = {}
@@ -642,7 +771,8 @@ async def health(user_id: str):
     db_ok, db_error, mine = True, None, []
     try:
         rows = await asyncio.get_event_loop().run_in_executor(None, _load_targets)
-        mine = [{"port": r["port"], "vessel": r["vessel"]} for r in rows if r.get("user_id") == user_id]
+        mine = [{"port": r["port"], "vessel": r["vessel"]} for r in rows
+                if r.get("user_id") == user_id and r.get("fcm_token")]
     except Exception as e:
         db_ok, db_error = False, str(e)[:120]
         invalidate_targets_cache()
@@ -684,7 +814,7 @@ async def get_schedule(port: str):
         raise HTTPException(status_code=400, detail=f"지원하지 않는 항구: {port}")
 
     loop = asyncio.get_event_loop()
-    vessels = await loop.run_in_executor(None, get_all_pob_info, port_key)
+    vessels = await loop.run_in_executor(None, cached_all_pob, port_key)
 
     return {"port": port_key, "count": len(vessels), "vessels": vessels}
 
@@ -700,7 +830,8 @@ async def search_vessel(port: str, vessel: str):
     loop = asyncio.get_event_loop()
     # 도선예보를 먼저 받아서, 거기 있는 콜사인으로 AIS를 찾는다 (AIS 조회는 메모리 캐시라 즉시 끝남)
     port_key = next((p for p in SUPPORTED_PORTS if p.upper() == port), port)
-    pob = await loop.run_in_executor(None, get_pob_info, vessel, port_key)
+    vessels = await loop.run_in_executor(None, cached_all_pob, port_key)
+    pob = find_pob_in(vessels, vessel)
     ais, last_ais = await loop.run_in_executor(None, lookup_ais, vessel, port_key, pob)
 
     return {
@@ -841,12 +972,10 @@ def remove_target(req: TargetRequest):
 
 @app.get("/targets/{user_id}")
 def get_targets(user_id: str):
+    """이 사용자의 타겟 목록 (메모리 캐시에서 응답 — DB 를 깨우지 않음)"""
     touch_user(user_id)
     try:
-        with get_conn() as conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                cur.execute("SELECT * FROM targets WHERE user_id=%s", (user_id,))
-                rows = [dict(r) for r in cur.fetchall()]
+        rows = [dict(r) for r in _load_targets() if r.get("user_id") == user_id]
         return {"targets": rows}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -856,27 +985,22 @@ def get_targets(user_id: str):
 async def get_target_details(user_id: str):
     """타겟 목록 + 각 선박의 도선예보/AIS 위치를 한 번에 돌려준다.
     (타겟 탭 카드와 '전체 지도' 화면용 — 선박마다 /search를 따로 부르지 않아도 된다)"""
-    await asyncio.get_event_loop().run_in_executor(None, touch_user, user_id)
+    touch_user(user_id)
+    loop = asyncio.get_event_loop()
     try:
-        with get_conn() as conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                cur.execute("SELECT port, vessel, last_key FROM targets WHERE user_id=%s ORDER BY id", (user_id,))
-                rows = [dict(r) for r in cur.fetchall()]
+        # 메모리 캐시에서 응답 (DB 를 깨우지 않음)
+        all_rows = await loop.run_in_executor(None, _load_targets)
+        rows = [dict(r) for r in all_rows if r.get("user_id") == user_id]
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    loop = asyncio.get_event_loop()
-    # 항구별 예보 목록은 한 번씩만 긁는다 (같은 항구 타겟이 여러 척이어도 1회)
+    # 항구별 예보는 공유 캐시 (여러 사람이 동시에 불러도 사이트는 2분에 한 번)
     ports = sorted({r["port"] for r in rows if r["port"] in SUPPORTED_PORTS})
-    schedules = await asyncio.gather(*[loop.run_in_executor(None, get_all_pob_info, p) for p in ports])
+    schedules = await asyncio.gather(*[loop.run_in_executor(None, cached_all_pob, p) for p in ports])
     by_port = dict(zip(ports, schedules))
 
     def find_pob(port: str, vessel: str):
-        v = clean_ship_name(vessel).upper()
-        for item in by_port.get(port, []):
-            if v and v in str(item.get("ship_name", "")).upper():
-                return item
-        return None
+        return find_pob_in(by_port.get(port, []), vessel)
 
     pobs = [find_pob(r["port"], r["vessel"]) for r in rows]
     ais_pairs = await asyncio.gather(*[
