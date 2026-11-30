@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 import firebase_admin
 from firebase_admin import credentials, messaging
 from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name
-from scraper.marinetraffic import get_vessel_info, start_ais_listener, ais_status
+from scraper.marinetraffic import get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -268,7 +268,15 @@ def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[di
     if ais:
         remember_ais(vessel, ais)
         return ais, None
-    return None, load_last_ais(vessel)
+    # 실시간 위치가 없으면: DB 에 남겨둔 마지막 위치 vs Open Waters 의 마지막 위치 중 더 최근 것
+    last = load_last_ais(vessel)
+    try:
+        ow = openwaters_last_known(clean_ship_name(name) or name, callsign=str(pob.get("callsign") or ""), port=port)
+    except Exception:
+        ow = None
+    if ow and (not last or (ow.get("updated_at") or 0) > (last.get("updated_at") or 0)):
+        last = ow
+    return None, last
 
 
 # ── 도선예보 변경 내용 요약 ────────────────────
@@ -443,6 +451,8 @@ async def startup():
     # 수신해서 캐시에 쌓아둔다. 검색 시점에는 이 캐시를 즉시 조회하므로
     # 매 요청마다 새로 연결해서 짧게 기다리는 것보다 훨씬 빠르고 적중률이 높다.
     asyncio.create_task(start_ais_listener())
+    # Open Waters: 한국 항구 근처 위치(AISHub 수신기)를 받는다. AISstream 과 같은 캐시에 합쳐진다.
+    asyncio.create_task(start_openwaters_listener())
 
 
 # ── 타겟 모니터링 (외부 스케줄러가 10분마다 호출) ──────────
