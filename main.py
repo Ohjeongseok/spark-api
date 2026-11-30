@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import firebase_admin
 from firebase_admin import credentials, messaging
 from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name
-from scraper.marinetraffic import get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known
+from scraper.marinetraffic import get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known, set_tracked_vessels, resolve_mmsi, in_korea_bbox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -610,6 +610,29 @@ async def monitor_targets(wait: bool = False):
     return {"status": "started", "last": _last_monitor}
 
 
+async def update_tracked_vessels(targets: list[dict], by_port: dict):
+    """타겟 선박 중 한국 해역 밖(또는 위치 미상)인 배의 MMSI 를 찾아 Open Waters 에서 따로 추적한다."""
+    loop = asyncio.get_event_loop()
+    seen, cands = set(), []
+    now = datetime.now(KST)
+    for t in targets:
+        key = (t["port"], clean_ship_name(t["vessel"]).upper())
+        if key in seen:
+            continue
+        seen.add(key)
+        pob = find_pob_in(by_port.get(t["port"]) or [], t["vessel"]) or {}
+        name = str(pob.get("ship_name") or clean_ship_name(t["vessel"]) or t["vessel"])
+        mmsi, pos = await loop.run_in_executor(None, resolve_mmsi, name, str(pob.get("callsign") or ""), t["port"])
+        if not mmsi:
+            continue
+        if pos and in_korea_bbox(pos.get("lat"), pos.get("lon")) and time.time() - (pos.get("updated_at") or 0) < 6 * 3600:
+            continue  # 이미 한국 해역 구독으로 잡히는 배
+        when = parse_pilot_time(_clean(pob.get("pilot_time")), now)
+        cands.append((when.timestamp() if when else float("inf"), mmsi))
+    cands.sort()
+    await set_tracked_vessels([m for _, m in cands])
+
+
 async def _run_monitor():
     results = []
     try:
@@ -642,6 +665,12 @@ async def _run_monitor():
                 print(f"⚠️ {p} 예보 조회 실패/빈 목록: {sch if isinstance(sch, Exception) else 'empty'}")
             else:
                 by_port[p] = sch
+
+        # 한국 해역 밖에 있는 타겟 선박은 MMSI 로 따로 추적 (도선 시간이 가까운 배부터 최대 10척)
+        try:
+            await update_tracked_vessels(targets, by_port)
+        except Exception as e:
+            print(f"타겟 선박 추적 갱신 실패(점검은 계속): {e}")
 
         def find_pob(port: str, vessel: str):
             # 예전에 "선명+부가표기"(예: 'XXX(2J)')로 등록된 타겟도 찾도록 순수 선명으로 비교
