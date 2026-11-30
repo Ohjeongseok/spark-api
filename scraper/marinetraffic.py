@@ -1,21 +1,25 @@
 """
 AISstream.io WebSocket 스크래퍼 - 백그라운드 상시 연결 + 캐시 방식
 
-기존에는 검색 요청이 올 때마다 새로 WebSocket에 연결해서 짧은 시간(10초) 동안
-해당 선박의 신호가 오기를 기다렸다. 그런데 한반도 연안은 AISstream의 지상 수신국이
-많지 않아 10초 동안 전체 수신 메시지가 20개 안팎에 불과했고, 그 안에 원하는 배의
-신호가 우연히 들어있어야만 위치를 찾을 수 있었다 (실제로 자주 실패).
+서버가 켜져 있는 동안 WebSocket 연결을 유지하며 수신되는 선박 위치를 메모리 캐시에 쌓아두고,
+검색 시점에는 캐시에서 즉시 찾는다.
 
-이제는 서버가 켜져 있는 동안 WebSocket 연결을 한 번 맺어서 계속 유지하고,
-수신되는 모든 선박의 위치 정보를 메모리 캐시에 누적 저장해둔다. 검색 시점에는
-이미 쌓여있는 캐시에서 즉시 조회하므로 응답이 훨씬 빠르고, 서버가 오래 켜져
-있을수록(=캐시가 쌓일수록) 적중률도 높아진다.
+선박 찾는 방법 (정확도 높은 순):
+  1) 콜사인 / IMO 번호 일치 — 도선예보(부산·마산·울산·여수)에 콜사인이 있으면 이것으로 찾는다.
+     AIS 정적 메시지(ShipStaticData)에 콜사인·IMO가 실려 오므로 MMSI 기준으로 묶어 둔다.
+  2) 선박명 완전 일치 (공백·기호 무시)
+  같은 조건에 여러 척이 걸리면(동명 선박) 해당 항구에서 가장 가까운 배를 고른다.
+
+예전에는 "이름 일부만 겹쳐도" 같은 배로 봤는데, 이름이 "0" 같은 짧은 배가 아무 선박에나
+매칭되어 엉뚱한 위치(예: 포항 선박이 인천 앞바다)가 나오는 문제가 있어 없앴다.
 """
 
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 import time
 import websockets
 
@@ -23,17 +27,70 @@ logger = logging.getLogger(__name__)
 AISSTREAM_WS_URL = "wss://stream.aisstream.io/v0/stream"
 
 # 동아시아 해역 (한국 전 연안 + 중국 연안 + 일본 전역)
-# 선박이 한국에 들어오기 전, 출항지인 중국/일본 항구에 있을 때부터
-# 위치를 추적할 수 있도록 범위를 한반도에서 동아시아 전체로 넓혔다.
 EAST_ASIA_BOUNDING_BOX = [[18.0, 108.0], [46.0, 146.0]]
 
-# 선박명(공백 제거, 대문자 정규화) -> 최신 위치 정보
-_AIS_CACHE: dict[str, dict] = {}
-_CACHE_MAX_AGE_SEC = 30 * 60  # 30분 넘게 갱신 안 된 데이터는 신뢰하지 않음
+_LIVE_MAX_AGE_SEC = 30 * 60        # 30분 넘은 위치는 "실시간"으로 보지 않음
+_CACHE_KEEP_SEC = 6 * 60 * 60      # 6시간 넘게 소식 없는 선박은 캐시에서 제거 (메모리 보호)
+
+# MMSI -> 선박 정보 (위치 + 정적 정보)
+_SHIPS: dict[str, dict] = {}
+# 이름/콜사인/IMO -> MMSI 집합 (빠른 조회용 색인)
+_BY_NAME: dict[str, set] = {}
+_BY_CALLSIGN: dict[str, set] = {}
+_BY_IMO: dict[str, set] = {}
+
+# 수신 통계 (/ais/status 에서 보여줌)
+_STATS = {
+    "connected": False,
+    "connected_since": None,
+    "reconnects": 0,
+    "last_error": None,
+    "messages_total": 0,
+    "last_message_at": None,
+    "recent": [],   # 최근 메시지 수신 시각 샘플(분당 수신량 계산용)
+}
+
+# 항구 근처 수신 현황을 보기 위한 대략적인 항구 좌표
+PORT_COORDS = {
+    "포항": (36.03, 129.42),
+    "마산": (35.10, 128.62),
+    "부산": (35.08, 129.06),
+    "울산": (35.48, 129.40),
+    "여수": (34.76, 127.78),
+}
 
 
-def _normalize(name: str) -> str:
-    return (name or "").strip().upper().replace(" ", "")
+def _norm_name(name: str) -> str:
+    """대문자 + 영문/숫자만 남김 (공백·기호·AIS 패딩 '@' 제거)"""
+    return re.sub(r"[^A-Z0-9]", "", (name or "").upper())
+
+
+def _norm_callsign(cs: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (cs or "").upper())
+
+
+def parse_callsign_imo(raw: str) -> tuple[str, str]:
+    """도선예보의 콜사인 필드 → (콜사인, IMO). 예: '5BWT6(9302621)' → ('5BWT6', '9302621')"""
+    raw = raw or ""
+    imo = ""
+    m = re.search(r"\b(\d{7})\b", raw)
+    if m:
+        imo = m.group(1)
+        raw = raw.replace(m.group(0), " ")
+    cs = _norm_callsign(re.sub(r"[()]", " ", raw))
+    return cs, imo
+
+
+def _index(table: dict, key: str, mmsi: str):
+    if key:
+        table.setdefault(key, set()).add(mmsi)
+
+
+def _distance_km(a: tuple, b: tuple) -> float:
+    lat1, lon1 = map(math.radians, a)
+    lat2, lon2 = map(math.radians, b)
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 6371 * 2 * math.asin(math.sqrt(h))
 
 
 async def start_ais_listener():
@@ -41,106 +98,205 @@ async def start_ais_listener():
     api_key = os.environ.get("AISSTREAM_API_KEY", "").strip()
     if not api_key:
         logger.warning("AISSTREAM_API_KEY 미설정 - AIS 실시간 위치 기능 비활성화")
+        _STATS["last_error"] = "AISSTREAM_API_KEY 미설정"
         return
 
     subscribe_msg = {
         "APIKey": api_key,
         "MessageType": "subscribe",
         "BoundingBoxes": [EAST_ASIA_BOUNDING_BOX],
-        "FilterMessageTypes": ["PositionReport", "ShipStaticData"],
+        "FilterMessageTypes": ["PositionReport", "StandardClassBPositionReport", "ShipStaticData"],
     }
 
+    backoff = 5
     while True:
         try:
-            async with websockets.connect(AISSTREAM_WS_URL, ping_timeout=20) as ws:
+            async with websockets.connect(AISSTREAM_WS_URL, ping_timeout=30, max_size=2**20) as ws:
                 await ws.send(json.dumps(subscribe_msg))
-                logger.info("AISstream 백그라운드 연결 성공 - 동아시아 해역 수신 시작")
-                count = 0
+                _STATS["connected"] = True
+                _STATS["connected_since"] = int(time.time())
+                logger.info("AISstream 연결 성공 - 동아시아 해역 수신 시작")
+                backoff = 5
                 async for raw in ws:
-                    count += 1
-                    if count % 200 == 0:
-                        logger.info(f"AISstream 누적 수신 {count}개, 캐시된 선박 수: {len(_AIS_CACHE)}")
                     try:
-                        msg = json.loads(raw)
+                        _handle_message(json.loads(raw))
                     except Exception:
                         continue
-                    _handle_message(msg)
         except Exception as e:
-            logger.error(f"AISstream 연결 끊김, 5초 후 재연결 시도: {e}")
-            await asyncio.sleep(5)
+            _STATS["last_error"] = f"{type(e).__name__}: {e}"[:200]
+            logger.error(f"AISstream 연결 끊김, {backoff}초 후 재연결: {e}")
+        _STATS["connected"] = False
+        _STATS["reconnects"] += 1
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 120)
 
 
 def _handle_message(msg: dict):
-    metadata = msg.get("MetaData", {})
-    ship_name = metadata.get("ShipName", "").strip().upper()
-    if not ship_name:
-        return
+    now = time.time()
+    _STATS["messages_total"] += 1
+    _STATS["last_message_at"] = int(now)
+    recent = _STATS["recent"]
+    if _STATS["messages_total"] % 10 == 0:  # 10개당 1개만 기록해 메모리 절약
+        recent.append(now)
+        if len(recent) > 3000:
+            del recent[:1000]
+    if _STATS["messages_total"] % 5000 == 0:
+        _prune(now)
 
     msg_type = msg.get("MessageType", "")
-    if msg_type not in ("PositionReport", "ShipStaticData"):
+    meta = msg.get("MetaData", {}) or {}
+    mmsi = str(meta.get("MMSI") or "").strip()
+    if not mmsi:
         return
 
-    lat = round(metadata.get("latitude", 0), 4)
-    lon = round(metadata.get("longitude", 0), 4)
-    mmsi = metadata.get("MMSI", "")
+    ship = _SHIPS.get(mmsi)
+    if ship is None:
+        ship = {"mmsi": mmsi, "name": "", "callsign": "", "imo": "", "destination": "N/A",
+                "eta": "N/A", "speed": "N/A", "course": "N/A", "heading": None,
+                "nav_status": "N/A", "lat": None, "lon": None, "updated_at": 0, "seen": now}
+        _SHIPS[mmsi] = ship
+    ship["seen"] = now
 
-    key = _normalize(ship_name)
-    existing = _AIS_CACHE.get(key, {})
+    name = (meta.get("ShipName") or "").strip().strip("@").strip()
+    if name and _norm_name(name) and _norm_name(name) != _norm_name(ship["name"]):
+        ship["name"] = name
+        _index(_BY_NAME, _norm_name(name), mmsi)
 
-    entry = {
+    if msg_type in ("PositionReport", "StandardClassBPositionReport"):
+        pos = (msg.get("Message", {}) or {}).get(msg_type, {}) or {}
+        lat, lon = meta.get("latitude"), meta.get("longitude")
+        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and abs(lat) <= 90 and abs(lon) <= 180 and not (lat == 0 and lon == 0):
+            ship["lat"], ship["lon"] = round(lat, 4), round(lon, 4)
+            ship["updated_at"] = now
+        sog, cog = pos.get("Sog"), pos.get("Cog")
+        if isinstance(sog, (int, float)) and sog < 102.3:
+            ship["speed"] = sog
+        if isinstance(cog, (int, float)) and cog < 360:
+            ship["course"] = cog
+        th = pos.get("TrueHeading", 511)
+        ship["heading"] = th if isinstance(th, (int, float)) and 0 <= th < 360 else None
+        if msg_type == "PositionReport":
+            ship["nav_status"] = _nav_status(pos.get("NavigationalStatus", 15))
+    elif msg_type == "ShipStaticData":
+        static = (msg.get("Message", {}) or {}).get("ShipStaticData", {}) or {}
+        sname = (static.get("Name") or "").strip().strip("@").strip()
+        if sname and _norm_name(sname) != _norm_name(ship["name"]):
+            ship["name"] = sname
+            _index(_BY_NAME, _norm_name(sname), mmsi)
+        cs = _norm_callsign(static.get("CallSign"))
+        if cs and cs != ship["callsign"]:
+            ship["callsign"] = cs
+            _index(_BY_CALLSIGN, cs, mmsi)
+        imo = static.get("ImoNumber")
+        if isinstance(imo, int) and 1000000 <= imo <= 9999999 and str(imo) != ship["imo"]:
+            ship["imo"] = str(imo)
+            _index(_BY_IMO, str(imo), mmsi)
+        ship["eta"] = _format_eta(static.get("Eta", {}))
+        dest = (static.get("Destination") or "").strip().strip("@").strip()
+        if dest:
+            ship["destination"] = dest
+
+
+def _prune(now: float):
+    """오래 소식 없는 선박을 캐시와 색인에서 제거"""
+    dead = [m for m, s in _SHIPS.items() if now - s.get("seen", 0) > _CACHE_KEEP_SEC]
+    for m in dead:
+        _SHIPS.pop(m, None)
+    if dead:
+        dead_set = set(dead)
+        for table in (_BY_NAME, _BY_CALLSIGN, _BY_IMO):
+            for k in list(table.keys()):
+                table[k] -= dead_set
+                if not table[k]:
+                    del table[k]
+
+
+def _to_result(ship: dict) -> dict:
+    lat, lon = ship["lat"], ship["lon"]
+    return {
         "position": f"{lat}°N, {lon}°E",
         "lat": lat,
         "lon": lon,
-        "destination": metadata.get("Destination") or existing.get("destination", "N/A"),
-        "map_url": f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{mmsi}",
-        "speed": existing.get("speed", "N/A"),
-        "course": existing.get("course", "N/A"),
-        "heading": existing.get("heading"),
-        "nav_status": existing.get("nav_status", "N/A"),
-        "eta": existing.get("eta", "N/A"),
-        "updated_at": time.time(),
+        "destination": ship["destination"],
+        "map_url": f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{ship['mmsi']}",
+        "speed": ship["speed"],
+        "course": ship["course"],
+        "heading": ship["heading"],
+        "nav_status": ship["nav_status"],
+        "eta": ship["eta"],
+        "mmsi": ship["mmsi"],
+        "ais_name": ship["name"],
+        "updated_at": int(ship["updated_at"]),
     }
 
-    if msg_type == "PositionReport":
-        pos = msg.get("Message", {}).get("PositionReport", {})
-        entry["speed"] = pos.get("Sog", "N/A")
-        entry["course"] = pos.get("Cog", "N/A")
-        # TrueHeading 511 = 정보 없음. 그 경우 지도에서는 course(COG)로 방향을 대신 그린다.
-        th = pos.get("TrueHeading", 511)
-        entry["heading"] = th if isinstance(th, (int, float)) and 0 <= th < 360 else None
-        entry["nav_status"] = _nav_status(pos.get("NavigationalStatus", 15))
-    elif msg_type == "ShipStaticData":
-        static = msg.get("Message", {}).get("ShipStaticData", {})
-        entry["eta"] = _format_eta(static.get("Eta", {}))
-        entry["destination"] = static.get("Destination") or entry["destination"]
 
-    _AIS_CACHE[key] = entry
+def get_vessel_info(vessel_name: str, timeout: int = 10, callsign: str = "", imo: str = "",
+                    port: str = "") -> dict | None:
+    """캐시에서 선박의 최근 위치를 찾는다. (timeout 인자는 하위 호환용, 사용하지 않음)
+    반환값의 match 필드: 'callsign' | 'imo' | 'name' — 어떤 기준으로 찾았는지."""
+    now = time.time()
+    candidates: list[tuple[str, str]] = []  # (mmsi, match_type)
 
+    cs, imo_from_cs = parse_callsign_imo(callsign)
+    imo = (imo or imo_from_cs or "").strip()
+    if imo:
+        candidates += [(m, "imo") for m in _BY_IMO.get(imo, ())]
+    if cs and not candidates:
+        candidates += [(m, "callsign") for m in _BY_CALLSIGN.get(cs, ())]
+    if not candidates:
+        key = _norm_name(vessel_name)
+        if len(key) >= 3:  # 너무 짧은 이름은 오탐 위험이 커서 이름으로 찾지 않는다
+            candidates += [(m, "name") for m in _BY_NAME.get(key, ())]
 
-def get_vessel_info(vessel_name: str, timeout: int = 10) -> dict | None:
-    """캐시에서 즉시 조회한다 (부분 매칭, 공백 무시). timeout 인자는 하위 호환용으로 남겨두되 사용하지 않는다."""
-    vessel_key = _normalize(vessel_name)
-    if not vessel_key:
+    live = []
+    for mmsi, how in candidates:
+        ship = _SHIPS.get(mmsi)
+        if not ship or ship["lat"] is None:
+            continue
+        if now - ship["updated_at"] > _LIVE_MAX_AGE_SEC:
+            continue
+        live.append((ship, how))
+    if not live:
         return None
 
-    hit = _AIS_CACHE.get(vessel_key)
-    if hit is None:
-        # 정확히 일치하는 키가 없으면 부분 매칭 (양방향 포함 관계)
-        for key, data in _AIS_CACHE.items():
-            if vessel_key in key or key in vessel_key:
-                hit = data
-                break
-
-    if hit is None:
-        return None
-
-    if time.time() - hit["updated_at"] > _CACHE_MAX_AGE_SEC:
-        return None  # 너무 오래된 데이터는 "현재 위치"로 신뢰하지 않음
-
-    # updated_at(수신 시각, epoch 초)도 함께 돌려줘서 앱이 "n분 전 위치"를 표시할 수 있게 한다.
-    out = dict(hit)
-    out["updated_at"] = int(hit["updated_at"])
+    # 동명 선박이 여러 척이면 해당 항구에서 가장 가까운 배
+    center = PORT_COORDS.get(port)
+    if center and len(live) > 1:
+        live.sort(key=lambda t: _distance_km(center, (t[0]["lat"], t[0]["lon"])))
+    else:
+        live.sort(key=lambda t: -t[0]["updated_at"])
+    ship, how = live[0]
+    out = _to_result(ship)
+    out["match"] = how
+    if center:
+        out["distance_km"] = round(_distance_km(center, (ship["lat"], ship["lon"])))
     return out
+
+
+def ais_status() -> dict:
+    """AIS 수신 상태 요약 (진단용)"""
+    now = time.time()
+    recent = _STATS["recent"]
+    last_5min = sum(1 for t in recent if now - t <= 300) * 10
+    fresh = [s for s in _SHIPS.values() if s["lat"] is not None and now - s["updated_at"] <= _LIVE_MAX_AGE_SEC]
+    near = {}
+    for p, c in PORT_COORDS.items():
+        near[p] = sum(1 for s in fresh if _distance_km(c, (s["lat"], s["lon"])) <= 40)
+    korea = sum(1 for s in fresh if 33.0 <= s["lat"] <= 38.7 and 124.5 <= s["lon"] <= 131.0)
+    return {
+        "connected": _STATS["connected"],
+        "connected_since": _STATS["connected_since"],
+        "reconnects": _STATS["reconnects"],
+        "last_error": _STATS["last_error"],
+        "messages_total": _STATS["messages_total"],
+        "messages_last_5min": last_5min,
+        "last_message_age_sec": int(now - _STATS["last_message_at"]) if _STATS["last_message_at"] else None,
+        "ships_cached": len(_SHIPS),
+        "ships_live_30min": len(fresh),
+        "ships_live_korea": korea,
+        "ships_live_within_40km_of_port": near,
+        "with_callsign": sum(1 for s in _SHIPS.values() if s["callsign"]),
+    }
 
 
 def _format_eta(eta) -> str:

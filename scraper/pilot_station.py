@@ -154,7 +154,8 @@ def _parse_pohang_pilot(vessel_name: str, config: dict) -> dict | None:
                 return {
                     "ship_name":  ship_name_raw,
                     "gt_loa":     gt_loa,
-                    "status":     _get_move_type(from_to),
+                    "status":     _pohang_status(direction, from_to),
+                    "direction":  direction,
                     "from_to":    from_to,
                     "pilot_time": work_time,
                     "tug":        tug,
@@ -190,10 +191,12 @@ def _parse_pohang_pilot_all(config: dict) -> list[dict]:
             return []
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        tables = soup.find_all("table")
+        seen = set()  # 표 안에 표가 들어간 구조라 같은 행이 여러 번 잡힌다 → 중복 제거
 
-        for table in tables:
-            for row in table.find_all("tr"):
+        for row in soup.find_all("tr"):
+                # 안쪽 표를 품고 있는 바깥 행은 건너뛴다 (그 안쪽 행이 따로 처리됨)
+                if row.find("table"):
+                    continue
                 cells = row.find_all("td")
 
                 if len(cells) < 8:
@@ -207,6 +210,7 @@ def _parse_pohang_pilot_all(config: dict) -> list[dict]:
                     continue
 
                 gt_loa    = cells[1].get_text(strip=True)
+                direction = cells[2].get_text(strip=True)
                 from_to   = cells[3].get_text(strip=True)
                 tug       = cells[4].get_text(strip=True)
                 pilot     = cells[5].get_text(strip=True)
@@ -214,10 +218,16 @@ def _parse_pohang_pilot_all(config: dict) -> list[dict]:
                 agent     = cells[7].get_text(strip=True) if len(cells) > 7 else "N/A"
                 remark    = cells[8].get_text(strip=True) if len(cells) > 8 else "N/A"
 
+                key = (ship_name_raw.upper(), direction, from_to, work_time)
+                if key in seen:
+                    continue
+                seen.add(key)
+
                 results.append({
                     "ship_name":  ship_name_raw,
                     "gt_loa":     gt_loa,
-                    "status":     _get_move_type(from_to),
+                    "status":     _pohang_status(direction, from_to),
+                    "direction":  direction,
                     "from_to":    from_to,
                     "pilot_time": work_time,
                     "tug":        tug,
@@ -232,6 +242,26 @@ def _parse_pohang_pilot_all(config: dict) -> list[dict]:
         logger.error(f"포항 전체 목록 파싱 실패: {e}")
 
     return results
+
+
+def _pohang_status(direction: str, from_to: str) -> str:
+    """포항 도선사회 '입출' 칸(入港/出港, 한자 표기)을 그대로 상태로 쓴다.
+    예전엔 이 칸을 무시하고 From→To 코드로 추측해서, 도착지가 빈 출항('42A→')까지
+    Shifting 으로 잘못 표시됐다. 칸이 비어 있을 때만 From→To 로 추측한다."""
+    d = (direction or "").strip().upper()
+    if any(k in d for k in ("入", "입")):
+        return "입항 🟢"
+    if any(k in d for k in ("出", "출")):
+        return "출항 🔴"
+    if any(k in d for k in ("移", "轉", "이동", "SHIFT")):
+        return "이동 🔄"
+    ft = (from_to or "").upper().replace(" ", "")
+    left, _, right = ft.partition("→")
+    if left.startswith("PS") or (not left and right):
+        return "입항 🟢"
+    if right.startswith("PS") or (left and not right):
+        return "출항 🔴"
+    return d or _get_move_type(from_to)
 
 
 def _get_move_type(from_to: str) -> str:
@@ -365,6 +395,17 @@ def _classify_move_generic(from_code: str, to_code: str) -> str:
     return 'Shifting 🔄'
 
 
+def clean_ship_name(name: str) -> str:
+    """선박명에 붙은 부가 표기를 떼어낸 순수 선명.
+    예: 'ATLANTIC ROYAL접안사유 : [작업]' → 'ATLANTIC ROYAL', 'SPECTRUM OF THE SEAS(2J)' → 'SPECTRUM OF THE SEAS'
+    (부산 도선사회 사이트는 선명 칸에 (2J)·(LNG/방폭무전기)·접안사유 같은 표기를 함께 넣는다)"""
+    n = name or ""
+    n = re.split(r"접안사유", n)[0]
+    n = re.sub(r"(\s*\([^()]*\))+\s*$", "", n)   # 끝에 붙은 (괄호 표기)들
+    n = re.sub(r"[가-힣].*$", "", n)                # 영문 선명 뒤에 붙은 한글 설명
+    return re.sub(r"\s+", " ", n).strip()
+
+
 def _status_emoji_busan(status: str) -> str:
     s = (status or '').strip()
     if s == '입항':
@@ -395,6 +436,21 @@ def _fetch_busan_rows() -> list[tuple]:
             texts = [c.get_text(strip=True) for c in td_cells]
             if len(texts) < 16:
                 continue
+            # 선명 칸: 선명은 <a> 링크 안에 있고, (2J)·(LNG/방폭무전기)·접안사유 같은 표기는
+            # 옆의 <font> 들로 붙어 있다 → 선명만 떼고 나머지는 특이사항으로 보관
+            name_cell = td_cells[2]
+            link = name_cell.find("a")
+            name = link.get_text(strip=True) if link else clean_ship_name(texts[2])
+            notes = []
+            for f in name_cell.find_all("font"):
+                t = re.sub(r"\s+", " ", f.get_text(" ", strip=True)).strip()
+                t = t.strip("()").strip()
+                t = re.sub(r"\s*:\s*\[(.*)\]$", r": \1", t)  # '접안사유 : [화물작업]' → '접안사유: 화물작업'
+                if t:
+                    notes.append(t)
+            texts = list(texts)
+            texts[2] = name or texts[2]
+            texts.append(" · ".join(notes))  # texts[16] = 특이사항
             rows.append((current_date, texts))
             continue
 
@@ -422,6 +478,7 @@ def _busan_row_to_dict(date: str, texts: list) -> dict:
         "tug":        texts[10],
         "agent":      texts[14] or texts[12],
         "berth":      texts[15],
+        "note":       texts[16] if len(texts) > 16 else "",
         "pilot_time": f"{date} {time_str}".strip() if date else time_str,
     }
 
@@ -435,10 +492,10 @@ def _parse_busan_pilot_all() -> list[dict]:
 
 
 def _parse_busan_pilot(vessel_name: str) -> dict | None:
-    vessel_upper = vessel_name.strip().upper()
+    vessel_upper = clean_ship_name(vessel_name).upper()
     try:
         for date, texts in _fetch_busan_rows():
-            if vessel_upper in texts[2].upper():
+            if vessel_upper and vessel_upper in texts[2].upper():
                 return _busan_row_to_dict(date, texts)
     except Exception as e:
         logger.error(f"부산 파싱 실패: {e}")
