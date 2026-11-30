@@ -29,6 +29,16 @@ AISSTREAM_WS_URL = "wss://stream.aisstream.io/v0/stream"
 # 동아시아 해역 (한국 전 연안 + 중국 연안 + 일본 전역)
 EAST_ASIA_BOUNDING_BOX = [[18.0, 108.0], [46.0, 146.0]]
 
+# ── Open Waters AIS (https://openwaters.io/ais/) ──
+# AISstream 은 포항·부산·울산·마산·여수 근처에 수신기가 없어 위치가 거의 안 잡힌다(실측 0척).
+# Open Waters 는 AISHub 의 한국 수신기 데이터를 함께 주므로 같은 항구에서 수백 척이 잡힌다.
+# 개인 용도는 계정·키 없이 익명 접속 가능 (익명 한도: 구독 면적 100 제곱도, 연결 2개).
+# 데이터를 화면에 보여줄 때는 출처 표기가 필요하다 → 결과에 attribution 을 담아 앱이 표시.
+OPENWATERS_WS_URL = "wss://ais.openwaters.io/v1/stream"
+# 한국 남부·동해안 + 제주·대마도 접근 해역: [최소위도, 최소경도, 최대위도, 최대경도] = 7×9 = 63 제곱도
+OPENWATERS_BBOX = [31.5, 123.5, 38.5, 132.5]
+OPENWATERS_ATTRIBUTION = "Open Waters AIS (https://openwaters.io/ais/) · AISHub (https://www.aishub.net)"
+
 _LIVE_MAX_AGE_SEC = 30 * 60        # 30분 넘은 위치는 "실시간"으로 보지 않음
 _CACHE_KEEP_SEC = 6 * 60 * 60      # 6시간 넘게 소식 없는 선박은 캐시에서 제거 (메모리 보호)
 
@@ -48,7 +58,82 @@ _STATS = {
     "messages_total": 0,
     "last_message_at": None,
     "recent": [],   # 최근 메시지 수신 시각 샘플(분당 수신량 계산용)
+    "by_source": {},  # 데이터 출처별 수신 건수 (aisstream / openwaters:aishub ...)
+    "openwaters": {"connected": False, "connected_since": None, "reconnects": 0, "last_error": None, "messages": 0},
 }
+
+
+def _parse_iso(ts: str) -> float | None:
+    """'2026-11-30T01:35:58.397947983+00:00' 처럼 소수점 9자리 시각도 읽는다 (파이썬 기본 파서는 6자리까지만)."""
+    if not ts:
+        return None
+    try:
+        from datetime import datetime
+        t = re.sub(r"(\.\d{6})\d+", r"\1", ts.replace("Z", "+00:00"))
+        return datetime.fromisoformat(t).timestamp()
+    except Exception:
+        return None
+
+
+async def start_openwaters_listener():
+    """Open Waters 익명 스트림으로 한국 해역을 구독한다. 접속하자마자 최근 30분 위치(snapshot)를 받고
+    이후 들어오는 위치를 계속 받는다. 끊어지면 자동 재연결."""
+    st = _STATS["openwaters"]
+    sub = {"type": "subscribe", "bbox": [OPENWATERS_BBOX], "snapshot": True}
+    backoff = 5
+    while True:
+        try:
+            async with websockets.connect(OPENWATERS_WS_URL, ping_timeout=30, max_size=2**22, open_timeout=20) as ws:
+                await ws.send(json.dumps(sub))
+                st["connected"] = True
+                st["connected_since"] = int(time.time())
+                logger.info("Open Waters 연결 성공 - 한국 해역 수신 시작")
+                backoff = 5
+                async for raw in ws:
+                    try:
+                        ev = json.loads(raw)
+                    except Exception:
+                        continue
+                    kind = ev.get("type")
+                    if kind == "error":
+                        st["last_error"] = str(ev.get("error"))[:200]
+                        logger.error(f"Open Waters 오류 응답: {ev}")
+                        continue
+                    if kind != "event":
+                        continue
+                    try:
+                        _handle_openwaters_event(ev)
+                        st["messages"] += 1
+                    except Exception:
+                        continue
+        except Exception as e:
+            st["last_error"] = f"{type(e).__name__}: {e}"[:200]
+            logger.error(f"Open Waters 연결 끊김, {backoff}초 후 재연결: {e}")
+        st["connected"] = False
+        st["reconnects"] += 1
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 120)
+
+
+def _handle_openwaters_event(ev: dict):
+    """Open Waters 이벤트를 AISstream 형식으로 바꿔 같은 처리기로 넘긴다 (필드 이름이 같은 go-ais 형식)."""
+    msg_type = ev.get("msg_type") or ""
+    if msg_type not in ("PositionReport", "StandardClassBPositionReport", "ShipStaticData"):
+        return
+    message = ev.get("message") or {}
+    converted = {
+        "MessageType": msg_type,
+        "MetaData": {
+            "MMSI": ev.get("mmsi"),
+            "ShipName": message.get("Name") if msg_type == "ShipStaticData" else "",
+            "latitude": ev.get("lat"),
+            "longitude": ev.get("lon"),
+        },
+        "Message": {msg_type: message},
+    }
+    src = "openwaters:" + str(ev.get("source") or "?")
+    _handle_message(converted, ts=_parse_iso(ev.get("time")), source=src,
+                    attribution=ev.get("attribution") or OPENWATERS_ATTRIBUTION)
 
 # 항구 근처 수신 현황을 보기 위한 대략적인 항구 좌표
 PORT_COORDS = {
@@ -131,9 +216,12 @@ async def start_ais_listener():
         backoff = min(backoff * 2, 120)
 
 
-def _handle_message(msg: dict):
+def _handle_message(msg: dict, ts: float | None = None, source: str = "aisstream", attribution: str | None = None):
+    """ts: 메시지가 실제로 송신된 시각(없으면 지금). Open Waters 의 snapshot 처럼 과거 위치가 섞여 올 때
+    받은 시각이 아니라 실제 시각으로 기록해야 '실시간'으로 잘못 표시되지 않는다."""
     now = time.time()
     _STATS["messages_total"] += 1
+    _STATS["by_source"][source] = _STATS["by_source"].get(source, 0) + 1
     _STATS["last_message_at"] = int(now)
     recent = _STATS["recent"]
     if _STATS["messages_total"] % 10 == 0:  # 10개당 1개만 기록해 메모리 절약
@@ -166,8 +254,13 @@ def _handle_message(msg: dict):
         pos = (msg.get("Message", {}) or {}).get(msg_type, {}) or {}
         lat, lon = meta.get("latitude"), meta.get("longitude")
         if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and abs(lat) <= 90 and abs(lon) <= 180 and not (lat == 0 and lon == 0):
+            when = ts if (ts and ts <= now + 60) else now
+            if when < (ship["updated_at"] or 0):
+                return  # 이미 더 최근 위치가 있다 (다른 출처가 먼저 알려줌)
             ship["lat"], ship["lon"] = round(lat, 4), round(lon, 4)
-            ship["updated_at"] = now
+            ship["updated_at"] = when
+            ship["source"] = source
+            ship["attribution"] = attribution
         sog, cog = pos.get("Sog"), pos.get("Cog")
         if isinstance(sog, (int, float)) and sog < 102.3:
             ship["speed"] = sog
@@ -227,6 +320,8 @@ def _to_result(ship: dict) -> dict:
         "mmsi": ship["mmsi"],
         "ais_name": ship["name"],
         "updated_at": int(ship["updated_at"]),
+        "source": ship.get("source") or "aisstream",
+        "attribution": ship.get("attribution") or "aisstream.io",
     }
 
 
@@ -273,6 +368,82 @@ def get_vessel_info(vessel_name: str, timeout: int = 10, callsign: str = "", imo
     return out
 
 
+# ── Open Waters 마지막 위치 검색 (실시간 위치가 없을 때만) ──
+_OW_LOOKUP_CACHE: dict[tuple, tuple[float, dict | None]] = {}
+_OW_LOOKUP_TTL_SEC = 15 * 60           # 같은 선박은 15분에 한 번만 조회 (익명 한도: 분당 20회)
+_OW_MAX_DISTANCE_KM = 1500             # 항구에서 이보다 먼 동명 선박은 다른 배로 본다
+
+
+def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") -> dict | None:
+    """Open Waters 검색으로 선박의 마지막 위치를 찾는다 (몇 시간~며칠 전일 수 있음 → stale=True).
+    이름이 정확히 같은 배 중 항구에서 가장 가까운 배, 콜사인이 있으면 콜사인이 같은 배를 우선."""
+    key_name = _norm_name(vessel_name)
+    if len(key_name) < 3:
+        return None
+    cache_key = (key_name, port)
+    hit = _OW_LOOKUP_CACHE.get(cache_key)
+    if hit and time.time() - hit[0] < _OW_LOOKUP_TTL_SEC:
+        return hit[1]
+    result = None
+    try:
+        import urllib.parse
+        import urllib.request
+        q = urllib.parse.quote(vessel_name.strip())
+        center = PORT_COORDS.get(port)
+        url = f"https://ais.openwaters.io/v1/vessels?q={q}"
+        if center:
+            url += f"&around={center[0]},{center[1]}"
+        req = urllib.request.Request(url, headers={"User-Agent": "SparkMobile/1.0 (personal pilot schedule app)"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            feats = json.loads(r.read().decode()).get("features", [])
+        cs, imo = parse_callsign_imo(callsign)
+        cands = []
+        for f in feats:
+            pr = f.get("properties") or {}
+            coords = (f.get("geometry") or {}).get("coordinates") or []
+            if len(coords) < 2 or _norm_name(pr.get("name")) != key_name:
+                continue
+            lon, lat = coords[0], coords[1]
+            dist = _distance_km(center, (lat, lon)) if center else 0
+            if center and dist > _OW_MAX_DISTANCE_KM:
+                continue
+            same_id = (cs and _norm_callsign(pr.get("callsign")) == cs) or (imo and str(pr.get("imo") or "") == imo)
+            cands.append((0 if same_id else 1, dist, lat, lon, pr))
+        if cands:
+            cands.sort(key=lambda c: (c[0], c[1]))
+            _, dist, lat, lon, pr = cands[0]
+            seen = _parse_iso(pr.get("seen")) or 0
+            sog, cog, hd = pr.get("sog"), pr.get("cog"), pr.get("heading")
+            result = {
+                "position": f"{round(lat, 4)}°N, {round(lon, 4)}°E",
+                "lat": round(lat, 4), "lon": round(lon, 4),
+                "destination": pr.get("destination") or "N/A",
+                "map_url": f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{pr.get('mmsi')}",
+                "speed": sog if isinstance(sog, (int, float)) else "N/A",
+                "course": cog if isinstance(cog, (int, float)) and cog < 360 else "N/A",
+                "heading": hd if isinstance(hd, (int, float)) and 0 <= hd < 360 else None,
+                "nav_status": _nav_status(pr["nav_status"]) if isinstance(pr.get("nav_status"), int) else "N/A",
+                "eta": pr.get("eta") or "N/A",
+                "mmsi": str(pr.get("mmsi") or ""),
+                "ais_name": pr.get("name") or "",
+                "updated_at": int(seen),
+                "near": pr.get("near"),
+                "distance_km": round(dist) if center else None,
+                "match": "callsign" if cands[0][0] == 0 else "name",
+                "source": "openwaters:" + str(pr.get("source") or "?"),
+                "attribution": OPENWATERS_ATTRIBUTION,
+                "stale": True,
+            }
+    except Exception as e:
+        logger.warning(f"Open Waters 검색 실패({vessel_name}): {e}")
+        return hit[1] if hit else None  # 실패하면 이전 결과라도
+    _OW_LOOKUP_CACHE[cache_key] = (time.time(), result)
+    if len(_OW_LOOKUP_CACHE) > 500:
+        for k in sorted(_OW_LOOKUP_CACHE, key=lambda k: _OW_LOOKUP_CACHE[k][0])[:200]:
+            _OW_LOOKUP_CACHE.pop(k, None)
+    return result
+
+
 def ais_status() -> dict:
     """AIS 수신 상태 요약 (진단용)"""
     now = time.time()
@@ -296,6 +467,9 @@ def ais_status() -> dict:
         "ships_live_korea": korea,
         "ships_live_within_40km_of_port": near,
         "with_callsign": sum(1 for s in _SHIPS.values() if s["callsign"]),
+        "live_by_source": {src: sum(1 for s in fresh if s.get("source") == src) for src in {s.get("source") for s in fresh}},
+        "messages_by_source": _STATS["by_source"],
+        "openwaters": {k: v for k, v in _STATS["openwaters"].items()},
     }
 
 
