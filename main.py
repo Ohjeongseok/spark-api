@@ -17,8 +17,8 @@ import time
 from datetime import datetime, timedelta, timezone
 import firebase_admin
 from firebase_admin import credentials, messaging
-from scraper.pilot_station import get_pob_info, get_all_pob_info
-from scraper.marinetraffic import get_vessel_info, start_ais_listener
+from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name
+from scraper.marinetraffic import get_vessel_info, start_ais_listener, ais_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -42,6 +42,66 @@ KST = timezone(timedelta(hours=9), "KST")  # 한국은 서머타임이 없어 �
 _monitor_lock = asyncio.Lock()
 _monitor_task: asyncio.Task | None = None
 _last_monitor: dict = {}
+_server_started_at = time.time()
+
+# ── 오래 연락 없는 사용자 정리 ──
+# 앱을 지운 폰의 타겟은 서버에 계속 남는다. 폰은 15분마다 /health 로 연락하므로,
+# 30일 넘게 아무 연락이 없는 사용자 ID 의 타겟·토큰만 지운다.
+# (Firebase 의 '앱 삭제됨' 응답에는 의존하지 않는다 — 토큰이 바뀐 정상 폰을 지울 위험이 있어서)
+INACTIVE_DELETE_DAYS = 30
+_SEEN_WRITE_INTERVAL_SEC = 12 * 60 * 60   # DB 에는 사용자당 12시간에 한 번만 기록 (Neon 을 자주 깨우지 않게)
+_CLEANUP_INTERVAL_SEC = 24 * 60 * 60      # 정리는 하루 한 번
+_seen_written: dict[str, float] = {}
+_last_cleanup = 0.0
+_last_cleanup_result: dict = {}
+
+
+def touch_user(user_id: str):
+    """이 사용자의 폰이 살아 있다고 기록 (12시간에 한 번만 DB에 씀). 실패해도 요청 처리는 계속."""
+    if not user_id:
+        return
+    now = time.time()
+    if now - _seen_written.get(user_id, 0) < _SEEN_WRITE_INTERVAL_SEC:
+        return
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO user_seen (user_id, last_seen) VALUES (%s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE SET last_seen = NOW()
+                """, (user_id,))
+            conn.commit()
+        _seen_written[user_id] = now
+    except Exception as e:
+        print(f"user_seen 기록 실패: {e}")
+
+
+def cleanup_inactive_users(force: bool = False) -> dict:
+    """30일 넘게 연락 없는 사용자의 타겟·토큰 삭제 (하루 한 번)."""
+    global _last_cleanup, _last_cleanup_result
+    now = time.time()
+    if not force and now - _last_cleanup < _CLEANUP_INTERVAL_SEC:
+        return _last_cleanup_result
+    _last_cleanup = now
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT user_id FROM user_seen
+                WHERE last_seen < NOW() - (%s || ' days')::interval
+            """, (str(INACTIVE_DELETE_DAYS),))
+            stale = [r[0] for r in cur.fetchall()]
+            deleted_targets = 0
+            if stale:
+                cur.execute("DELETE FROM targets WHERE user_id = ANY(%s)", (stale,))
+                deleted_targets = cur.rowcount
+                cur.execute("DELETE FROM fcm_tokens WHERE user_id = ANY(%s)", (stale,))
+                cur.execute("DELETE FROM user_seen WHERE user_id = ANY(%s)", (stale,))
+        conn.commit()
+    if stale:
+        invalidate_targets_cache()
+        print(f"🧹 {INACTIVE_DELETE_DAYS}일 무연락 사용자 {len(stale)}명, 타겟 {deleted_targets}개 정리")
+    _last_cleanup_result = {"at": int(now), "users": len(stale), "targets": deleted_targets}
+    return _last_cleanup_result
 
 # 점검용 타겟 목록 메모리 캐시.
 # Neon 무료 DB는 5분간 쿼리가 없으면 잠들고, 깨어 있는 시간만큼 월 100 CU-시간에서 차감된다.
@@ -131,12 +191,27 @@ def init_db():
                     seen_at DOUBLE PRECISION NOT NULL
                 )
             """)
+            # 사용자별 마지막 연락 시각 (30일 무연락 정리용)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_seen (
+                    user_id TEXT PRIMARY KEY,
+                    last_seen TIMESTAMP NOT NULL DEFAULT NOW()
+                )
+            """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS fcm_tokens (
                     user_id TEXT PRIMARY KEY,
                     token TEXT NOT NULL,
                     updated_at TIMESTAMP DEFAULT NOW()
                 )
+            """)
+            # 기록이 없는 기존 사용자는 "지금 연락 옴"으로 등록 → 배포 직후 누구도 지워지지 않고 30일 유예
+            cur.execute("""
+                INSERT INTO user_seen (user_id, last_seen)
+                SELECT DISTINCT user_id, NOW() FROM targets
+                UNION
+                SELECT user_id, NOW() FROM fcm_tokens
+                ON CONFLICT (user_id) DO NOTHING
             """)
         conn.commit()
 
@@ -182,9 +257,14 @@ def load_last_ais(vessel: str) -> dict | None:
         return None
 
 
-def lookup_ais(vessel: str) -> tuple[dict | None, dict | None]:
-    """(실시간 ais, 마지막 위치 last_ais). 실시간이 있으면 저장하고 last_ais는 None."""
-    ais = get_vessel_info(vessel)
+def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[dict | None, dict | None]:
+    """(실시간 ais, 마지막 위치 last_ais). 실시간이 있으면 저장하고 last_ais는 None.
+    도선예보(pob)에 콜사인이 있으면 이름보다 콜사인/IMO로 먼저 찾는다 (동명 선박·오매칭 방지)."""
+    pob = pob or {}
+    name = str(pob.get("ship_name") or vessel)
+    ais = get_vessel_info(name, callsign=str(pob.get("callsign") or ""), port=port)
+    if not ais and name.strip().upper() != vessel.strip().upper():
+        ais = get_vessel_info(vessel, callsign=str(pob.get("callsign") or ""), port=port)
     if ais:
         remember_ais(vessel, ais)
         return ais, None
@@ -203,6 +283,7 @@ _CHANGE_LABELS = [
     ("berth_side", "접현"),
     ("draft", "흘수"),
     ("agent", "대리점"),
+    ("note", "특이사항"),
 ]
 
 
@@ -226,6 +307,8 @@ def describe_changes(old_key: str, pob: dict) -> str:
         old = {}
     changes = []
     for field, label in _CHANGE_LABELS:
+        if field not in old and old:
+            continue  # 예전 기록에 없던 항목(새로 추가된 필드)은 변경으로 보지 않는다
         before, after = _clean(old.get(field)), _clean(pob.get(field))
         if before == after:
             continue
@@ -295,7 +378,7 @@ def maybe_send_reminder(target: dict, pob: dict, fcm_token: str) -> str | None:
 
     vessel, port = target["vessel"], target["port"]
     left = max(1, int(round(minutes)))
-    title = f"⏰ {vessel} 도선 {left}분 전"
+    title = f"⏰ {clean_ship_name(vessel) or vessel} 도선 {left}분 전"
     parts = [f"{port}항", when.strftime("%H:%M")] + [
         _clean(pob.get(k)) for k in ("status", "from_to") if _clean(pob.get(k)) not in ("", "N/A")
     ]
@@ -396,6 +479,10 @@ async def monitor_targets(wait: bool = False):
 async def _run_monitor():
     results = []
     try:
+        try:
+            await asyncio.get_event_loop().run_in_executor(None, cleanup_inactive_users)
+        except Exception as e:
+            print(f"무연락 사용자 정리 실패(점검은 계속): {e}")
         targets = await asyncio.get_event_loop().run_in_executor(None, _load_targets)
         print(f"🔍 타겟 {len(targets)}개 확인 중...")
         if not targets:
@@ -418,7 +505,8 @@ async def _run_monitor():
                 by_port[p] = sch
 
         def find_pob(port: str, vessel: str):
-            v = vessel.strip().upper()
+            # 예전에 "선명+부가표기"(예: 'XXX(2J)')로 등록된 타겟도 찾도록 순수 선명으로 비교
+            v = clean_ship_name(vessel).upper()
             for item in by_port.get(port) or []:
                 if v and v in str(item.get("ship_name", "")).upper():
                     return item
@@ -461,14 +549,26 @@ async def _run_monitor():
                 _missing.pop(mkey, None)
                 current_key = json.dumps(pob, ensure_ascii=False, sort_keys=True)
 
-                if current_key != last_key:
+                if current_key != last_key and last_key and not describe_changes(last_key, pob):
+                    # 알림 대상 항목(작업일시·상태·From→To·선석 등)은 그대로이고 표기만 바뀐 경우
+                    # (예: 서버 업데이트로 선명 정리·특이사항 추가) → 알림 없이 기록만 갱신
+                    with get_conn() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "UPDATE targets SET last_key = %s WHERE user_id = %s AND port = %s AND vessel = %s",
+                                (current_key, user_id, port, vessel)
+                            )
+                        conn.commit()
+                    target['last_key'] = current_key
+                    entry = {"vessel": vessel, "status": "no_change", "silent_update": True}
+                elif current_key != last_key:
                     if last_key == '':
-                        title = f"🚢 {vessel} 도선예보 등록"
+                        title = f"🚢 {clean_ship_name(vessel) or vessel} 도선예보 등록"
                         summary = summarize_pob(pob)
                         body = f"{port}항 · {summary}" if summary else f"{port} 항구 도선예보가 등록됐습니다"
                         channel_id = "pilot_registered_channel"
                     else:
-                        title = f"🔔 {vessel} 도선예보 변경"
+                        title = f"🔔 {clean_ship_name(vessel) or vessel} 도선예보 변경"
                         # 무엇이 바뀌었는지(예: 작업일시 14:00 → 16:30)를 본문에 보여준다
                         body = describe_changes(last_key, pob) or f"{port} 항구 도선예보 내용이 변경됐습니다"
                         channel_id = "schedule_changed_channel"
@@ -520,6 +620,42 @@ def root():
     return {"status": "ok", "message": "Spark Mobile API"}
 
 
+@app.get("/health/{user_id}")
+async def health(user_id: str):
+    """폰이 15분마다 부르는 연동 상태 확인.
+    DB를 매번 깨우지 않도록 메모리의 타겟 목록(점검용 캐시)만 본다. 캐시가 비어 있을 때만 DB를 한 번 읽는다.
+    - db_ok: DB에서 타겟 목록을 읽을 수 있는지
+    - targets: 알림 토큰과 함께 등록돼 있어서 실제로 알림이 갈 수 있는 이 사용자의 타겟 수
+    - monitor_age_sec: 알림 점검(/monitor)이 마지막으로 끝난 뒤 지난 시간 (서버 재시작 직후면 null)"""
+    now = time.time()
+    await asyncio.get_event_loop().run_in_executor(None, touch_user, user_id)
+    db_ok, db_error, mine = True, None, []
+    try:
+        rows = await asyncio.get_event_loop().run_in_executor(None, _load_targets)
+        mine = [{"port": r["port"], "vessel": r["vessel"]} for r in rows if r.get("user_id") == user_id]
+    except Exception as e:
+        db_ok, db_error = False, str(e)[:120]
+        invalidate_targets_cache()
+    finished = _last_monitor.get("finished_at")
+    return {
+        "ok": True,
+        "server_time": int(now),
+        "uptime_sec": int(now - _server_started_at),
+        "db_ok": db_ok,
+        "db_error": db_error,
+        "targets": len(mine),
+        "target_list": mine,
+        "monitor_age_sec": int(now - finished) if finished else None,
+        "monitor_error": _last_monitor.get("error"),
+    }
+
+
+@app.get("/ais/status")
+def get_ais_status():
+    """AIS 수신 상태 (연결 여부, 수신량, 항구 근처에서 잡히는 선박 수) — 진단용"""
+    return ais_status()
+
+
 @app.get("/ports")
 def get_ports():
     return {"ports": SUPPORTED_PORTS}
@@ -552,12 +688,10 @@ async def search_vessel(port: str, vessel: str):
         raise HTTPException(status_code=400, detail=f"지원하지 않는 항구: {port}")
 
     loop = asyncio.get_event_loop()
-    # pob(도선예보)와 ais(실시간 위치)를 동시에 조회해서 대기 시간을 줄인다
-    # (순차 실행 시 최악의 경우 pob 시간 + AIS 최대 대기(10초)가 그대로 더해짐)
-    pob, (ais, last_ais) = await asyncio.gather(
-        loop.run_in_executor(None, get_pob_info, vessel, port),
-        loop.run_in_executor(None, lookup_ais, vessel),
-    )
+    # 도선예보를 먼저 받아서, 거기 있는 콜사인으로 AIS를 찾는다 (AIS 조회는 메모리 캐시라 즉시 끝남)
+    port_key = next((p for p in SUPPORTED_PORTS if p.upper() == port), port)
+    pob = await loop.run_in_executor(None, get_pob_info, vessel, port_key)
+    ais, last_ais = await loop.run_in_executor(None, lookup_ais, vessel, port_key, pob)
 
     return {
         "port": port,
@@ -577,6 +711,7 @@ class FcmTokenRequest(BaseModel):
 
 @app.post("/fcm-token")
 def register_fcm_token(req: FcmTokenRequest):
+    touch_user(req.user_id)
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -602,18 +737,40 @@ class PushTestRequest(BaseModel):
     user_id: str
     title: str = "🚢 테스트 알림"
     body: str = "Spark 푸시 알림 테스트입니다"
+    channel_id: str | None = None  # pilot_registered_channel / schedule_changed_channel / pilot_imminent_channel
+    delay_sec: int = 0             # 앱을 닫고 소리를 들어볼 수 있게 잠시 뒤에 보낸다 (최대 30초)
+
+
+_TEST_CHANNELS = {"pilot_registered_channel", "schedule_changed_channel", "pilot_imminent_channel"}
+
+
+async def _send_test_later(token: str, req: PushTestRequest, delay: int):
+    await asyncio.sleep(delay)
+    await asyncio.get_event_loop().run_in_executor(
+        None, lambda: send_push_notification(token, req.title, req.body, {"test": "1"},
+                                             channel_id=req.channel_id if req.channel_id in _TEST_CHANNELS else None))
 
 
 @app.post("/push-test")
-def push_test(req: PushTestRequest):
+async def push_test(req: PushTestRequest):
+    """알림 테스트. 앱이 열려 있으면 안드로이드가 알림창에 띄우지 않으므로,
+    앱의 테스트 버튼은 delay_sec 을 줘서 사용자가 홈 화면으로 나간 뒤 도착하게 한다."""
     try:
-        with get_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT token FROM fcm_tokens WHERE user_id = %s", (req.user_id,))
-                row = cur.fetchone()
+        def find_token():
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT token FROM fcm_tokens WHERE user_id = %s", (req.user_id,))
+                    return cur.fetchone()
+        row = await asyncio.get_event_loop().run_in_executor(None, find_token)
         if not row:
-            raise HTTPException(status_code=404, detail="해당 user_id의 FCM 토큰 없음")
-        success = send_push_notification(row[0], req.title, req.body)
+            raise HTTPException(status_code=404, detail="이 기기의 알림 토큰이 서버에 없어요. 앱을 다시 열어주세요")
+        delay = max(0, min(int(req.delay_sec or 0), 30))
+        if delay:
+            asyncio.create_task(_send_test_later(row[0], req, delay))
+            return {"success": True, "scheduled_in_sec": delay}
+        channel = req.channel_id if req.channel_id in _TEST_CHANNELS else None
+        success = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: send_push_notification(row[0], req.title, req.body, {"test": "1"}, channel_id=channel))
         return {"success": success, "token_preview": row[0][:20] + "..."}
     except HTTPException:
         raise
@@ -632,6 +789,7 @@ class TargetRequest(BaseModel):
 
 @app.post("/targets")
 def add_target(req: TargetRequest):
+    touch_user(req.user_id)
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -655,6 +813,7 @@ def add_target(req: TargetRequest):
 
 @app.delete("/targets")
 def remove_target(req: TargetRequest):
+    touch_user(req.user_id)
     try:
         with get_conn() as conn:
             with conn.cursor() as cur:
@@ -672,6 +831,7 @@ def remove_target(req: TargetRequest):
 
 @app.get("/targets/{user_id}")
 def get_targets(user_id: str):
+    touch_user(user_id)
     try:
         with get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
@@ -686,6 +846,7 @@ def get_targets(user_id: str):
 async def get_target_details(user_id: str):
     """타겟 목록 + 각 선박의 도선예보/AIS 위치를 한 번에 돌려준다.
     (타겟 탭 카드와 '전체 지도' 화면용 — 선박마다 /search를 따로 부르지 않아도 된다)"""
+    await asyncio.get_event_loop().run_in_executor(None, touch_user, user_id)
     try:
         with get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
@@ -701,21 +862,24 @@ async def get_target_details(user_id: str):
     by_port = dict(zip(ports, schedules))
 
     def find_pob(port: str, vessel: str):
-        v = vessel.strip().upper()
+        v = clean_ship_name(vessel).upper()
         for item in by_port.get(port, []):
             if v and v in str(item.get("ship_name", "")).upper():
                 return item
         return None
 
-    ais_pairs = await asyncio.gather(*[loop.run_in_executor(None, lookup_ais, r["vessel"]) for r in rows])
+    pobs = [find_pob(r["port"], r["vessel"]) for r in rows]
+    ais_pairs = await asyncio.gather(*[
+        loop.run_in_executor(None, lookup_ais, r["vessel"], r["port"], pob) for r, pob in zip(rows, pobs)
+    ])
 
     targets = []
-    for r, (ais, last_ais) in zip(rows, ais_pairs):
+    for r, pob, (ais, last_ais) in zip(rows, pobs, ais_pairs):
         targets.append({
             "port": r["port"],
             "vessel": r["vessel"],
             "watching": bool(r.get("last_key")),
-            "pob": find_pob(r["port"], r["vessel"]),
+            "pob": pob,
             "ais": ais,
             "last_ais": last_ais,
         })
