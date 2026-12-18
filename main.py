@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timedelta, timezone
 import firebase_admin
 from firebase_admin import credentials, messaging
-from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name
+from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name, yeosu_date_info
 from scraper.marinetraffic import get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known, set_tracked_vessels, resolve_mmsi, in_korea_bbox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -158,6 +158,7 @@ def cleanup_inactive_users(force: bool = False) -> dict:
                 deleted_targets = cur.rowcount
                 cur.execute("DELETE FROM fcm_tokens WHERE user_id = ANY(%s)", (to_delete,))
                 cur.execute("DELETE FROM user_seen WHERE user_id = ANY(%s)", (to_delete,))
+                cur.execute("DELETE FROM user_settings WHERE user_id = ANY(%s)", (to_delete,))
         conn.commit()
     if to_delete:
         invalidate_targets_cache()
@@ -271,6 +272,14 @@ def init_db():
                     updated_at TIMESTAMP DEFAULT NOW()
                 )
             """)
+            # 사용자별 알림 설정: 변경 알림에서 뺄 항목(쉼표로 구분, 예: "pilot,tug")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    user_id TEXT PRIMARY KEY,
+                    muted_fields TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMP DEFAULT NOW()
+                )
+            """)
             # 기록이 없는 기존 사용자는 "지금 연락 옴"으로 등록 → 배포 직후 누구도 지워지지 않고 30일 유예
             cur.execute("""
                 INSERT INTO user_seen (user_id, last_seen)
@@ -354,8 +363,8 @@ def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[di
 
 
 # ── 항구 예보 공유 캐시 ────────────────────
-# 여러 사람의 위젯·검색·항구 현황이 같은 항구를 동시에 찾아도 도선사회 사이트는 2분에 한 번만 조회한다.
-_SCHEDULE_TTL_SEC = 120
+# 여러 사람의 위젯·검색·항구 현황이 같은 항구를 동시에 찾아도 도선사회 사이트는 5분에 한 번만 조회한다.
+_SCHEDULE_TTL_SEC = 300
 _SCHEDULE_FAIL_TTL_SEC = 30   # 사이트 장애로 빈 목록이면 30초만 기억 (너무 자주 재시도하지 않게)
 _sched_cache: dict[str, tuple[float, list]] = {}
 _sched_locks: dict[str, threading.Lock] = {p: threading.Lock() for p in SUPPORTED_PORTS}
@@ -416,8 +425,39 @@ def summarize_pob(pob: dict) -> str:
     return " · ".join(p for p in parts if p and p != "N/A")
 
 
-def describe_changes(old_key: str, pob: dict) -> str:
-    """이전 상태(JSON 문자열)와 현재 예보를 비교해 무엇이 바뀌었는지 설명한다."""
+# 사용자가 "이 항목이 바뀐 것은 알리지 않기"로 고를 수 있는 항목.
+# 작업일시(pilot_time)는 이 앱의 핵심이라 끌 수 없다.
+MUTABLE_FIELDS = [f for f, _ in _CHANGE_LABELS if f != "pilot_time"]
+
+# 사용자별 제외 항목 (메모리). 서버 시작 시 DB 에서 한 번 읽고, 설정을 바꿀 때만 DB 에 쓴다.
+_muted_fields: dict[str, frozenset] = {}
+
+
+def load_user_settings():
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, muted_fields FROM user_settings")
+            rows = cur.fetchall()
+    _muted_fields.clear()
+    for user_id, muted in rows:
+        fields = frozenset(f for f in (muted or "").split(",") if f in MUTABLE_FIELDS)
+        if fields:
+            _muted_fields[user_id] = fields
+    print(f"📥 알림 설정 불러옴: {len(_muted_fields)}명")
+
+
+def _only_date_added(before: str, after: str) -> bool:
+    """예전 기록에는 날짜가 없고, 새 값은 같은 시각 앞에 날짜(MM-DD)만 붙은 경우인가"""
+    m = re.fullmatch(r"\d{1,2}-\d{1,2}(?:\(불확실\))? (.+)", after)
+    if not m or re.match(r"\d{1,2}-\d{1,2} ", before):
+        return False
+    old = {"AM:AM": "AM", "PM:PM": "PM"}.get(before, before)
+    return old == m.group(1)
+
+
+def describe_changes(old_key: str, pob: dict, muted: frozenset = frozenset()) -> str:
+    """이전 상태(JSON 문자열)와 현재 예보를 비교해 무엇이 바뀌었는지 설명한다.
+    muted: 사용자가 알림에서 뺀 항목. 그 항목만 바뀌었으면 빈 문자열 → 알림 없이 기록만 갱신된다."""
     try:
         old = json.loads(old_key) if old_key else {}
     except Exception:
@@ -426,11 +466,18 @@ def describe_changes(old_key: str, pob: dict) -> str:
         old = {}
     changes = []
     for field, label in _CHANGE_LABELS:
+        if field in muted:
+            continue  # 사용자가 알림에서 뺀 항목
         if field not in old and old:
             continue  # 예전 기록에 없던 항목(새로 추가된 필드)은 변경으로 보지 않는다
         before, after = _clean(old.get(field)), _clean(pob.get(field))
         if before == after:
             continue
+        if field == "pilot_time":
+            if _only_date_added(before, after):
+                continue  # 여수·광양: 표기에 날짜만 새로 붙은 것 (13:30 → 12-18 13:30, PM:PM → 12-19 PM)
+            if before.replace("(불확실)", "") == after.replace("(불확실)", ""):
+                continue  # 날짜·시각은 그대로이고 "(불확실)" 표시만 붙거나 떨어진 것
         if before and after:
             changes.append(f"{label} {before} → {after}")
         elif after:
@@ -561,6 +608,10 @@ async def startup():
         load_ais_memory()
     except Exception as e:
         print(f"마지막 위치 기록 불러오기 실패: {e}")
+    try:
+        load_user_settings()
+    except Exception as e:
+        print(f"알림 설정 불러오기 실패: {e}")
     init_firebase()
     # AIS 백그라운드 리스너: 서버가 켜져 있는 동안 계속 한반도 연안 AIS 신호를
     # 수신해서 캐시에 쌓아둔다. 검색 시점에는 이 캐시를 즉시 조회하므로
@@ -717,9 +768,11 @@ async def _run_monitor():
                 _missing.pop(mkey, None)
                 current_key = json.dumps(pob, ensure_ascii=False, sort_keys=True)
 
-                if current_key != last_key and last_key and not describe_changes(last_key, pob):
+                muted = _muted_fields.get(user_id, frozenset())
+                if current_key != last_key and last_key and not describe_changes(last_key, pob, muted):
                     # 알림 대상 항목(작업일시·상태·From→To·선석 등)은 그대로이고 표기만 바뀐 경우
-                    # (예: 서버 업데이트로 선명 정리·특이사항 추가) → 알림 없이 기록만 갱신
+                    # (예: 서버 업데이트로 선명 정리·특이사항 추가), 또는 사용자가 알림에서 뺀 항목
+                    # (예: 도선사·예선)만 바뀐 경우 → 알림 없이 기록만 갱신
                     with get_conn() as conn:
                         with conn.cursor() as cur:
                             cur.execute(
@@ -738,7 +791,7 @@ async def _run_monitor():
                     else:
                         title = f"🔔 {clean_ship_name(vessel) or vessel} 도선예보 변경"
                         # 무엇이 바뀌었는지(예: 작업일시 14:00 → 16:30)를 본문에 보여준다
-                        body = describe_changes(last_key, pob) or f"{port} 항구 도선예보 내용이 변경됐습니다"
+                        body = describe_changes(last_key, pob, muted) or f"{port} 항구 도선예보 내용이 변경됐습니다"
                         channel_id = "schedule_changed_channel"
 
                     send_push_notification(fcm_token, title, body, {
@@ -845,7 +898,10 @@ async def get_schedule(port: str):
     loop = asyncio.get_event_loop()
     vessels = await loop.run_in_executor(None, cached_all_pob, port_key)
 
-    return {"port": port_key, "count": len(vessels), "vessels": vessels}
+    out = {"port": port_key, "count": len(vessels), "vessels": vessels}
+    if port_key == "여수":
+        out["date_info"] = dict(yeosu_date_info)  # 날짜를 어떻게 정했는지 (점검용)
+    return out
 
 
 @app.get("/search/{port}/{vessel}")
@@ -899,6 +955,53 @@ def register_fcm_token(req: FcmTokenRequest):
         return {"success": True, "message": "FCM 토큰 등록 완료"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ── 알림 설정 ──────────────────────────────
+
+class SettingsRequest(BaseModel):
+    user_id: str
+    muted_fields: list[str] = []   # 변경 알림에서 뺄 항목 (예: ["pilot", "tug"])
+
+
+def _settings_view(user_id: str) -> dict:
+    return {
+        "muted_fields": sorted(_muted_fields.get(user_id, frozenset())),
+        # 앱이 화면을 그릴 때 쓰는 전체 항목 (작업일시는 끌 수 없으므로 빠져 있다)
+        "fields": [{"key": f, "label": label} for f, label in _CHANGE_LABELS if f in MUTABLE_FIELDS],
+    }
+
+
+@app.get("/settings/{user_id}")
+def get_settings(user_id: str):
+    touch_user(user_id)
+    return _settings_view(user_id)
+
+
+@app.post("/settings")
+def save_settings(req: SettingsRequest):
+    """변경 알림에서 뺄 항목을 저장한다. 알 수 없는 항목과 작업일시는 무시한다."""
+    touch_user(req.user_id)
+    fields = frozenset(f for f in req.muted_fields if f in MUTABLE_FIELDS)
+    if fields == _muted_fields.get(req.user_id, frozenset()):
+        return {"success": True, **_settings_view(req.user_id)}  # 그대로면 DB 를 깨우지 않는다
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO user_settings (user_id, muted_fields, updated_at)
+                    VALUES (%s, %s, NOW())
+                    ON CONFLICT (user_id)
+                    DO UPDATE SET muted_fields = EXCLUDED.muted_fields, updated_at = NOW()
+                """, (req.user_id, ",".join(sorted(fields))))
+            conn.commit()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    if fields:
+        _muted_fields[req.user_id] = fields
+    else:
+        _muted_fields.pop(req.user_id, None)
+    return {"success": True, **_settings_view(req.user_id)}
 
 
 # ── 테스트용 푸시 발송 ──────────────────────
@@ -1023,7 +1126,7 @@ async def get_target_details(user_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    # 항구별 예보는 공유 캐시 (여러 사람이 동시에 불러도 사이트는 2분에 한 번)
+    # 항구별 예보는 공유 캐시 (여러 사람이 동시에 불러도 사이트는 5분에 한 번)
     ports = sorted({r["port"] for r in rows if r["port"] in SUPPORTED_PORTS})
     schedules = await asyncio.gather(*[loop.run_in_executor(None, cached_all_pob, p) for p in ports])
     by_port = dict(zip(ports, schedules))
