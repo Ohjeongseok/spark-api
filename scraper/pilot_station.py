@@ -577,7 +577,20 @@ def _parse_ulsan_pilot(vessel_name: str) -> dict | None:
 # ── 여수/광양/하동 도선사회 (통합 페이지) ──────────────────────────
 # 컬럼(colspan 확장 후): NO|Spec|SW|Vessel|GRT|DFT|Seq|POB|From|To|B|PLTs*4|수습|CF|B/T|Tug|C|AGT|Line|C/S
 
+# 이 사이트는 날짜 칸이 없고, 하루치씩 묶어서 "시각이 정해진 배(시각순) → AM(오전, 시각 미정) → PM(오후, 시각 미정)"
+# 순서로 이어 붙여 보여준다. 그래서 줄 순서로 날짜를 알아낸다 (_yeosu_assign_dates).
+
+from datetime import datetime, timedelta, timezone
+
+_KST = timezone(timedelta(hours=9))
+YEOSU_UNSURE = "(불확실)"  # 줄 순서만으로는 날짜를 확정할 수 없을 때 날짜 뒤에 붙인다
+
+# 마지막 조회에서 날짜를 어떻게 정했는지 (점검용, /schedule/여수 응답의 date_info 로 노출)
+yeosu_date_info: dict = {}
+
+
 def _fetch_yeosu_rows() -> list[list]:
+    """예보 줄 목록. 각 줄 맨 끝에 날짜 "MM-DD"(모르면 "")를 덧붙여 돌려준다."""
     soup = _fetch_page("http://www.yspilot.co.kr/forecast")
     if not soup:
         return []
@@ -586,22 +599,128 @@ def _fetch_yeosu_rows() -> list[list]:
     if len(tables) < 5:
         return []
 
-    rows = []
+    rows = []          # 예보 줄
+    header_dates = []  # 각 예보 줄 바로 위쪽 구분 줄에 적힌 날짜 (없으면 None)
+    short_rows = []    # 예보가 아닌 짧은 줄의 글자 (점검용)
+    current_header = None
     trs = tables[4].find_all("tr")
     for tr in trs[1:]:
         cells = tr.find_all("td")
         texts = [c.get_text(strip=True) for c in cells]
         if len(texts) < 23:
+            # 예보가 아닌 줄(구분 줄 등): 날짜가 적혀 있는지 본다
+            joined = " ".join(c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"]))
+            joined = " ".join(joined.split())
+            if joined:
+                short_rows.append(joined[:60])
+                d = _yeosu_header_date(joined)
+                if d:
+                    current_header = d
             continue
         rows.append(texts)
+        header_dates.append(current_header)
 
-    return rows
+    dates, source = _yeosu_assign_dates([t[7] for t in rows], header_dates)
+    yeosu_date_info.clear()
+    yeosu_date_info.update({
+        "source": source,                      # "header"(사이트에 날짜 줄이 있음) / "order"(줄 순서로 추정)
+        "days": sorted({d for d in dates if d}),   # "(불확실)"이 붙은 날짜는 추정이 틀릴 수 있음
+        "short_rows": short_rows[:12],
+    })
+    return [texts + [date] for texts, date in zip(rows, dates)]
+
+
+def _yeosu_header_date(text: str) -> str | None:
+    """구분 줄에 날짜가 적혀 있으면 "MM-DD" 로 돌려준다 (예: 2026-12-19, 2026.12.19, 12월 19일)."""
+    m = re.search(r"(\d{4})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})", text) \
+        or re.search(r"()(\d{1,2})\s*월\s*(\d{1,2})\s*일", text)
+    if not m:
+        return None
+    month, day = int(m.group(2)), int(m.group(3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    return f"{month:02d}-{day:02d}"
+
+
+def _yeosu_time_kind(raw: str) -> tuple[int, int]:
+    """POB 칸 → (하루 안에서의 순서, 분). 시각=0, AM=1, PM=2, 알 수 없음=-1"""
+    raw = (raw or "").strip().upper()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if m and int(m.group(1)) <= 23 and int(m.group(2)) <= 59:
+        return 0, int(m.group(1)) * 60 + int(m.group(2))
+    if raw.startswith("AM"):
+        return 1, 0
+    if raw.startswith("PM"):
+        return 2, 0
+    return -1, 0
+
+
+def _yeosu_assign_dates(pob_times: list[str], header_dates: list | None = None,
+                        now: datetime | None = None) -> tuple[list[str], str]:
+    """줄마다 날짜("MM-DD")를 정한다.
+
+    1) 사이트에 날짜 구분 줄이 있으면 그것을 쓴다.
+    2) 없으면 줄 순서로 추정한다. 하루 안에서는 "시각(오름차순) → AM → PM" 순서이므로,
+       순서가 되돌아가면(PM 다음에 시각/AM, AM 다음에 시각, 시각이 앞 줄보다 이름) 다음 날로 넘어간 것이다.
+       첫 묶음의 날짜는 첫 시각이 지금과 가장 가까워지는 날(어제/오늘/내일)로 잡는다.
+    """
+    now = now or datetime.now(_KST)
+    n = len(pob_times)
+    if header_dates and n and all(header_dates):
+        return list(header_dates), "header"
+
+    # 묶음(하루) 번호 매기기
+    groups, g = [], 0
+    prev_rank, prev_min = None, 0
+    for raw in pob_times:
+        rank, minutes = _yeosu_time_kind(raw)
+        if rank >= 0:
+            if prev_rank is not None and (rank < prev_rank or (rank == 0 and prev_rank == 0 and minutes < prev_min)):
+                g += 1
+            prev_rank, prev_min = rank, minutes
+        groups.append(g)
+
+    # 첫 묶음의 날짜: 첫 줄이 시각이면 지금과 가장 가까운 날, 아니면 오늘
+    start = now.date()
+    if n:
+        rank, minutes = _yeosu_time_kind(pob_times[0])
+        if rank == 0:
+            best = None
+            for offset in (-1, 0, 1):
+                day = now.date() + timedelta(days=offset)
+                when = datetime(day.year, day.month, day.day, minutes // 60, minutes % 60, tzinfo=_KST)
+                gap = abs((when - now).total_seconds())
+                if best is None or gap < best[0]:
+                    best = (gap, day)
+            start = best[1]
+
+    dates = [(start + timedelta(days=k)).strftime("%m-%d") for k in groups]
+
+    # 시각이 정해진 배가 하나도 없는 묶음(AM·PM 뿐)은 사실 여러 날이 붙어 있어도 구분할 수 없다
+    # (예: 24일 AM, 25일 AM 이 한 묶음처럼 보임). 그런 묶음이 처음 나오는 곳부터는 날짜가 밀릴 수 있으므로
+    # 그 뒤 전부를 "불확실"로 표시한다. 줄이 하나뿐인 묶음은 그 자체로는 헷갈릴 일이 없다.
+    timed = set(k for k, raw in zip(groups, pob_times) if _yeosu_time_kind(raw)[0] == 0)
+    sizes: dict[int, int] = {}
+    for k in groups:
+        sizes[k] = sizes.get(k, 0) + 1
+    doubtful_from = min((k for k in sizes if k not in timed and sizes[k] >= 2), default=None)
+    if doubtful_from is not None:
+        dates = [d + YEOSU_UNSURE if k >= doubtful_from else d for d, k in zip(dates, groups)]
+    return dates, "order"
+
+
+def _yeosu_pilot_time(raw: str, date: str) -> str:
+    """"12-19 13:30" / "12-19 PM"(오후, 시각 미정) / "12-24(불확실) AM". 날짜를 모르면 시각만."""
+    rank, _ = _yeosu_time_kind(raw)
+    label = {1: "AM", 2: "PM"}.get(rank, (raw or "").strip())
+    return f"{date} {label}".strip() if date else label
 
 
 def _yeosu_row_to_dict(texts: list) -> dict:
     from_code, to_code = texts[8], texts[9]
     grt, dft = texts[4], texts[5]
     agent, line = texts[20], texts[21]
+    date = texts[-1] if len(texts) > 23 and re.fullmatch(r"(\d{2}-\d{2}(\(불확실\))?)?", texts[-1] or "") else ""
     return {
         "ship_name":  texts[3],
         "gross_ton":  f"{grt} G/T" if grt else "N/A",
@@ -613,7 +732,7 @@ def _yeosu_row_to_dict(texts: list) -> dict:
         "tug":        texts[18],
         "agent":      f"{agent} {line}".strip(),
         "callsign":   texts[22],
-        "pilot_time": texts[7],
+        "pilot_time": _yeosu_pilot_time(texts[7], date),
     }
 
 
