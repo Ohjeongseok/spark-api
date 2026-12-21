@@ -41,6 +41,7 @@ OPENWATERS_ATTRIBUTION = "Open Waters AIS (https://openwaters.io/ais/) · AISHub
 
 _LIVE_MAX_AGE_SEC = 30 * 60        # 30분 넘은 위치는 "실시간"으로 보지 않음
 _CACHE_KEEP_SEC = 6 * 60 * 60      # 6시간 넘게 소식 없는 선박은 캐시에서 제거 (메모리 보호)
+CACHE_KEEP_SEC = _CACHE_KEEP_SEC   # main.py 에서 "캐시에 남은 마지막 위치"를 꺼낼 때 쓰는 한도
 
 # MMSI -> 선박 정보 (위치 + 정적 정보)
 _SHIPS: dict[str, dict] = {}
@@ -120,8 +121,11 @@ def in_korea_bbox(lat, lon) -> bool:
     return lat is not None and lon is not None and b[0] <= lat <= b[2] and b[1] <= lon <= b[3]
 
 
-def resolve_mmsi(vessel_name: str, callsign: str = "", port: str = "") -> tuple[str | None, dict | None]:
-    """선박명(+콜사인)으로 MMSI 와 알려진 위치를 찾는다. 캐시에 없으면 Open Waters 검색(15분 캐시)."""
+def resolve_mmsi(vessel_name: str, callsign: str = "", port: str = "",
+                 known_mmsi: str = "") -> tuple[str | None, dict | None]:
+    """선박명(+콜사인)으로 MMSI 와 알려진 위치를 찾는다. 캐시에 없으면 Open Waters 검색(15분 캐시).
+    known_mmsi: 예전에 이 배로 확인됐던 MMSI. Open Waters 검색에 더 이상 안 나와도(오래 안 잡힌 배)
+                이 번호로 계속 추적할 수 있게 한다."""
     cs, imo = parse_callsign_imo(callsign)
     mm = set()
     if imo:
@@ -142,9 +146,15 @@ def resolve_mmsi(vessel_name: str, callsign: str = "", port: str = "") -> tuple[
     if best and (best[0] <= _OW_MAX_DISTANCE_KM or cs or imo):
         s = best[2]
         return best[1], {"lat": s["lat"], "lon": s["lon"], "updated_at": s["updated_at"]}
-    r = openwaters_last_known(vessel_name, callsign=callsign, port=port)
+    r = openwaters_last_known(vessel_name, callsign=callsign, port=port, known_mmsi=known_mmsi)
     if r and r.get("mmsi"):
         return r["mmsi"], r
+    known = str(known_mmsi or "").strip()
+    if known.isdigit() and len(known) == 9:
+        # 검색에는 안 나오지만 번호는 아는 배: 이름을 캐시에 등록해 두어야, 추적 중에 위치가 들어왔을 때
+        # (위치 신호에는 선박명이 없다) 이름으로 찾을 수 있다.
+        _seed_ship({"mmsi": known, "name": vessel_name, "callsign": parse_callsign_imo(callsign)[0]})
+        return known, None
     return None, None
 
 
@@ -427,9 +437,13 @@ def _to_result(ship: dict) -> dict:
 
 
 def get_vessel_info(vessel_name: str, timeout: int = 10, callsign: str = "", imo: str = "",
-                    port: str = "") -> dict | None:
+                    port: str = "", max_age_sec: float | None = None) -> dict | None:
     """캐시에서 선박의 최근 위치를 찾는다. (timeout 인자는 하위 호환용, 사용하지 않음)
-    반환값의 match 필드: 'callsign' | 'imo' | 'name' — 어떤 기준으로 찾았는지."""
+    반환값의 match 필드: 'callsign' | 'imo' | 'name' — 어떤 기준으로 찾았는지.
+    max_age_sec: 이 시간 안에 받은 위치만 인정. 기본은 "실시간" 기준(30분).
+                 더 크게 주면 캐시에 남아 있는 몇 시간 전 위치도 돌려준다(마지막 위치용)."""
+    if max_age_sec is None:
+        max_age_sec = _LIVE_MAX_AGE_SEC
     now = time.time()
     candidates: list[tuple[str, str]] = []  # (mmsi, match_type)
 
@@ -449,7 +463,7 @@ def get_vessel_info(vessel_name: str, timeout: int = 10, callsign: str = "", imo
         ship = _SHIPS.get(mmsi)
         if not ship or ship["lat"] is None:
             continue
-        if now - ship["updated_at"] > _LIVE_MAX_AGE_SEC:
+        if now - ship["updated_at"] > max_age_sec:
             continue
         live.append((ship, how))
     if not live:
@@ -476,7 +490,8 @@ _OW_MAX_DISTANCE_KM = 3000             # 이름만 같은 배는 항구에서 �
                                        # 콜사인·IMO 가 일치하면 거리와 상관없이 같은 배로 본다
 
 
-def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") -> dict | None:
+def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "",
+                          known_mmsi: str = "") -> dict | None:
     """Open Waters 검색으로 선박의 마지막 위치를 찾는다 (몇 시간~며칠 전일 수 있음 → stale=True).
     이름이 정확히 같은 배 중 항구에서 가장 가까운 배, 콜사인이 있으면 콜사인이 같은 배를 우선."""
     key_name = _norm_name(vessel_name)
@@ -507,7 +522,8 @@ def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") 
                 continue
             lon, lat = coords[0], coords[1]
             dist = _distance_km(center, (lat, lon)) if center else 0
-            same_id = bool((cs and _norm_callsign(pr.get("callsign")) == cs) or (imo and str(pr.get("imo") or "") == imo))
+            same_id = bool((cs and _norm_callsign(pr.get("callsign")) == cs) or (imo and str(pr.get("imo") or "") == imo)
+                           or (known_mmsi and str(pr.get("mmsi") or "") == str(known_mmsi)))
             if center and dist > _OW_MAX_DISTANCE_KM and not same_id:
                 continue
             cands.append((0 if same_id else 1, dist, lat, lon, pr))
@@ -532,7 +548,9 @@ def openwaters_last_known(vessel_name: str, callsign: str = "", port: str = "") 
                 "updated_at": int(seen),
                 "near": pr.get("near"),
                 "distance_km": round(dist) if center else None,
-                "match": "callsign" if cands[0][0] == 0 else "name",
+                "match": ("mmsi" if (known_mmsi and str(pr.get("mmsi") or "") == str(known_mmsi)
+                                     and not (cs and _norm_callsign(pr.get("callsign")) == cs)) else "callsign")
+                         if cands[0][0] == 0 else "name",
                 "source": "openwaters:" + str(pr.get("source") or "?"),
                 "attribution": OPENWATERS_ATTRIBUTION,
                 "stale": True,
