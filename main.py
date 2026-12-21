@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import firebase_admin
 from firebase_admin import credentials, messaging
 from scraper.pilot_station import get_pob_info, get_all_pob_info, clean_ship_name, yeosu_date_info
-from scraper.marinetraffic import get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known, set_tracked_vessels, resolve_mmsi, in_korea_bbox
+from scraper.marinetraffic import CACHE_KEEP_SEC, get_vessel_info, start_ais_listener, start_openwaters_listener, ais_status, openwaters_last_known, set_tracked_vessels, resolve_mmsi, in_korea_bbox
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -340,26 +340,53 @@ def load_last_ais(vessel: str) -> dict | None:
     return data
 
 
+# 이보다 오래된 "마지막 위치"는 보여주지 않는다 (기본 3일)
+LAST_AIS_MAX_AGE_SEC = float(os.environ.get("LAST_AIS_MAX_AGE_DAYS", "3")) * 86400
+
+
 def lookup_ais(vessel: str, port: str = "", pob: dict | None = None) -> tuple[dict | None, dict | None]:
     """(실시간 ais, 마지막 위치 last_ais). 실시간이 있으면 저장하고 last_ais는 None.
     도선예보(pob)에 콜사인이 있으면 이름보다 콜사인/IMO로 먼저 찾는다 (동명 선박·오매칭 방지)."""
     pob = pob or {}
     name = str(pob.get("ship_name") or vessel)
-    ais = get_vessel_info(name, callsign=str(pob.get("callsign") or ""), port=port)
+    callsign = str(pob.get("callsign") or "")
+    ais = get_vessel_info(name, callsign=callsign, port=port)
     if not ais and name.strip().upper() != vessel.strip().upper():
-        ais = get_vessel_info(vessel, callsign=str(pob.get("callsign") or ""), port=port)
+        ais = get_vessel_info(vessel, callsign=callsign, port=port)
     if ais:
         remember_ais(vessel, ais)
         return ais, None
-    # 실시간 위치가 없으면: DB 에 남겨둔 마지막 위치 vs Open Waters 의 마지막 위치 중 더 최근 것
+
+    # 실시간(30분 이내) 위치가 없으면, 아래 셋 중 가장 최근 것을 "마지막 위치"로 쓴다.
+    # 1) 서버가 직접 받은 신호 중 캐시에 남아 있는 것 (30분~6시간 전)
+    recent = get_vessel_info(name, callsign=callsign, port=port, max_age_sec=CACHE_KEEP_SEC)
+    if recent:
+        remember_ais(vessel, recent)
+    # 2) 예전에 받아서 기억해 둔 위치 (1번을 방금 기억했으면 그것이 들어 있다)
     last = load_last_ais(vessel)
+    # 3) Open Waters 검색 결과. 예전에 확인된 MMSI 가 있으면 같은 번호의 배를 우선한다(동명 선박 방지).
     try:
-        ow = openwaters_last_known(clean_ship_name(name) or name, callsign=str(pob.get("callsign") or ""), port=port)
+        ow = openwaters_last_known(clean_ship_name(name) or name, callsign=callsign, port=port,
+                                   known_mmsi=str((last or {}).get("mmsi") or ""))
     except Exception:
         ow = None
     if ow and (not last or (ow.get("updated_at") or 0) > (last.get("updated_at") or 0)):
         last = ow
+    # 너무 오래된 위치는 지금 위치와 무관할 가능성이 커서 보여주지 않는다 → 앱에는 "AIS 신호 없음"으로 표시.
+    # (기억해 둔 기록과 MMSI 는 지우지 않으므로 추적은 계속된다)
+    if last and time.time() - (last.get("updated_at") or 0) > LAST_AIS_MAX_AGE_SEC:
+        last = None
     return None, last
+
+
+def record_target_position(vessel: str, port: str, pob: dict | None = None):
+    """점검 때마다 호출: 타겟 선박이 서버 캐시에 잡혀 있으면 그 위치를 기억해 둔다.
+    예전에는 누가 앱·위젯을 열어 조회할 때만 기억했기 때문에, 아무도 보지 않는 동안 지나간 위치는 남지 않았다."""
+    pob = pob or {}
+    name = str(pob.get("ship_name") or clean_ship_name(vessel) or vessel)
+    pos = get_vessel_info(name, callsign=str(pob.get("callsign") or ""), port=port, max_age_sec=CACHE_KEEP_SEC)
+    if pos:
+        remember_ais(vessel, pos)
 
 
 # ── 항구 예보 공유 캐시 ────────────────────
@@ -673,7 +700,12 @@ async def update_tracked_vessels(targets: list[dict], by_port: dict):
         seen.add(key)
         pob = find_pob_in(by_port.get(t["port"]) or [], t["vessel"]) or {}
         name = str(pob.get("ship_name") or clean_ship_name(t["vessel"]) or t["vessel"])
-        mmsi, pos = await loop.run_in_executor(None, resolve_mmsi, name, str(pob.get("callsign") or ""), t["port"])
+        try:
+            record_target_position(t["vessel"], t["port"], pob)  # 지금 잡혀 있으면 마지막 위치로 기억
+        except Exception as e:
+            print(f"타겟 위치 기록 실패({t['vessel']}): {e}")
+        known = str((load_last_ais(t["vessel"]) or {}).get("mmsi") or "")
+        mmsi, pos = await loop.run_in_executor(None, resolve_mmsi, name, str(pob.get("callsign") or ""), t["port"], known)
         if not mmsi:
             continue
         if pos and in_korea_bbox(pos.get("lat"), pos.get("lon")) and time.time() - (pos.get("updated_at") or 0) < 6 * 3600:
