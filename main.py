@@ -509,6 +509,8 @@ def describe_changes(old_key: str, pob: dict, muted: frozenset = frozenset()) ->
         before, after = _clean(old.get(field)), _clean(pob.get(field))
         if before == after:
             continue
+        if field == "agent" and (not after or before.startswith(after + " ")):
+            continue  # 대리점 표기 정리(여수·광양 "팬스코 광양" → "팬스코", 부산 선사 칸 제외)는 변경으로 보지 않는다
         if field == "pilot_time":
             if _only_date_added(before, after):
                 continue  # 여수·광양: 표기에 날짜만 새로 붙은 것 (13:30 → 12-18 13:30, PM:PM → 12-19 PM)
