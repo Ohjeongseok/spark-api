@@ -476,7 +476,7 @@ def _busan_row_to_dict(date: str, texts: list) -> dict:
         "pilot":      texts[8],
         "callsign":   texts[9],
         "tug":        texts[10],
-        "agent":      texts[14] or texts[12],
+        "agent":      texts[14],  # AGENT 칸만 (LINE 칸은 선사라 쓰지 않음)
         "berth":      texts[15],
         "note":       texts[16] if len(texts) > 16 else "",
         "pilot_time": f"{date} {time_str}".strip() if date else time_str,
@@ -719,7 +719,7 @@ def _yeosu_pilot_time(raw: str, date: str) -> str:
 def _yeosu_row_to_dict(texts: list) -> dict:
     from_code, to_code = texts[8], texts[9]
     grt, dft = texts[4], texts[5]
-    agent, line = texts[20], texts[21]
+    agent = texts[20]  # AGT 칸만 (옆의 Line 칸은 대리점이 아니므로 읽지 않음)
     date = texts[-1] if len(texts) > 23 and re.fullmatch(r"(\d{2}-\d{2}(\(불확실\))?)?", texts[-1] or "") else ""
     return {
         "ship_name":  texts[3],
@@ -730,7 +730,7 @@ def _yeosu_row_to_dict(texts: list) -> dict:
         "berth_side": texts[10],
         "pilot":      texts[11],
         "tug":        texts[18],
-        "agent":      f"{agent} {line}".strip(),
+        "agent":      agent.strip(),
         "callsign":   texts[22],
         "pilot_time": _yeosu_pilot_time(texts[7], date),
     }
