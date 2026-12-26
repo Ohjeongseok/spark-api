@@ -447,9 +447,18 @@ def _clean(v) -> str:
 
 
 def summarize_pob(pob: dict) -> str:
-    """등록 알림용 한 줄 요약: 작업일시 · 상태 · From→To"""
+    """등록 알림용 한 줄 요약: 작업일시 · 상태 · From→To · 대리점"""
     parts = [_clean(pob.get(k)) for k in ("pilot_time", "status", "from_to")]
+    agent = agent_text(pob)
+    if agent:
+        parts.append(agent)
     return " · ".join(p for p in parts if p and p != "N/A")
+
+
+def agent_text(pob: dict) -> str:
+    """알림에 붙일 "대리점 OO" (대리점 정보가 없으면 빈 문자열)"""
+    agent = _clean((pob or {}).get("agent"))
+    return f"대리점 {agent}" if agent and agent not in ("N/A", "-") else ""
 
 
 # 사용자가 "이 항목이 바뀐 것은 알리지 않기"로 고를 수 있는 항목.
@@ -575,6 +584,8 @@ def maybe_send_reminder(target: dict, pob: dict, fcm_token: str) -> str | None:
     parts = [f"{port}항", when.strftime("%H:%M")] + [
         _clean(pob.get(k)) for k in ("status", "from_to") if _clean(pob.get(k)) not in ("", "N/A")
     ]
+    if agent_text(pob):
+        parts.append(agent_text(pob))
     body = " · ".join(parts)
     send_push_notification(fcm_token, title, body, {"port": port, "vessel": vessel},
                            channel_id="pilot_imminent_channel")
@@ -824,6 +835,9 @@ async def _run_monitor():
                         title = f"🔔 {clean_ship_name(vessel) or vessel} 도선예보 변경"
                         # 무엇이 바뀌었는지(예: 작업일시 14:00 → 16:30)를 본문에 보여준다
                         body = describe_changes(last_key, pob, muted) or f"{port} 항구 도선예보 내용이 변경됐습니다"
+                        # 대리점이 바뀐 게 아니면 맨 아래에 현재 대리점을 붙인다 (어느 배인지 알아보기 쉽게)
+                        if agent_text(pob) and "대리점 " not in body:
+                            body += "\n" + agent_text(pob)
                         channel_id = "schedule_changed_channel"
 
                     send_push_notification(fcm_token, title, body, {
